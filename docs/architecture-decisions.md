@@ -1,0 +1,165 @@
+# Architecture Decision Records — Antigravity Bot
+
+> **Status**: Living document (mirrored in Linear Project Documents and `docs/architecture-decisions.md` once scaffolded). Every consequential architectural choice is recorded here with options considered, decision, consequences, and verification status. Update whenever live probes, gate findings, or requirement changes alter a decision.
+
+---
+
+## Index
+
+| ID | Title | Status | Verified By |
+| :--- | :--- | :--- | :--- |
+| **ADR-001** | Python 3.12+ Runtime, Dependencies, Logging & Single-Instance Lock | Accepted (Verified) | T01, T03 |
+| **ADR-002** | Antigravity Engine via `agy acp --sandbox` (JSON-RPC 2.0) | Accepted (Verified — Live Gate 1) | T02, T05, T06, T10 |
+| **ADR-003** | Slack Socket Mode (`slack-bolt`), Streaming & Sleep/Wake Watchdog | Accepted (Unit-Verified; Awaiting Gate 2–3) | T11, T12, T16, T20 |
+| **ADR-004** | Session Mapping, Thread Isolation & Context Overflow Policy | Accepted (Unit-Verified; Awaiting Gate 2–3) | T08, T11, T16, T19, T20 |
+| **ADR-005** | OpenClaw-Style Markdown Memory + SQLite FTS5 Index | Accepted (Verified — Live Gate 1) | T03, T04, T10 |
+| **ADR-006** | Security Boundary, Secret Hygiene & Interactive Permission Gate | Accepted (Verified — Live Gate 1; Awaiting Gate 2–3) | T01, T05, T07, T10, T13, T16, T20 |
+| **ADR-007** | Proactive Heartbeat & Cron Scheduler with Sleep/Wake Misfire Guard | Accepted (Unit-Verified; Awaiting Gate 3) | T03, T08, T17, T19, T20 |
+| **ADR-008** | Local macOS Process Lifecycle (`launchd` & TCC `~/Documents`) | Accepted (Unit-Verified; Awaiting Gate 4) | T21, T23 |
+| **ADR-009** | Attachment Sandbox Boundary, Download Security & TTL Lifecycle | Accepted (Sandbox Verified T02; Unit-Verified T14, T19) | T02, T14, T16, T19 |
+| **ADR-010** | Slack App Home Dashboard & Safe Modal Editing | Accepted (Unit-Verified; Awaiting Gate 2–3) | T11, T15, T16, T19, T20 |
+| **ADR-011** | Unified Event Gateway, Priority EventBus & Gmail IMAP IDLE Watcher | Accepted (Unit-Verified; Awaiting Gate 3) | T03, T08, T11, T17, T18, T19, T20 |
+
+---
+
+## ADR-001: Python 3.12+ Runtime, Dependencies, Logging & Single-Instance Lock
+
+- **Context**: The host Mac currently has macOS system Python 3.9.6 (EOL, LibreSSL) and Homebrew (`/opt/homebrew/bin/brew`). We need modern async I/O for Socket Mode WebSockets, stdio JSON-RPC, IMAP IDLE push connections, SQLite FTS5, secret-safe rotating logs from day 1, and single-instance protection.
+- **Decision**:
+  - Standardize on **Python 3.12+** (`brew install python@3.12`) in `.venv`.
+  - Runtime dependencies: `slack-bolt`, `aiohttp`, `aioimaplib`, `keyring`, `pydantic`, `pyyaml`, `croniter`. Dev dependencies: `pytest`, `pytest-asyncio`, `ruff`.
+  - **Async SQLite strategy**: Use stdlib `sqlite3` with `WAL` mode, `PRAGMA busy_timeout = 5000`, `PRAGMA foreign_keys = ON`, wrapped via `asyncio.to_thread()` behind an async lock.
+  - **Logging from T01**: Structured rotating file logs (`RotatingFileHandler` under `data/logs/bot.log`) with a mandatory **secret-redaction filter** scrubbing `xoxb-*`, `xapp-*`, Bearer tokens, and all secret values loaded from `SecretStore` before writing.
+  - **Single-instance lock**: Acquire a non-blocking `fcntl.flock` lock on `data/bot.lock` at `agy-bot run` startup so manual runs and `launchd` never open dual Socket Mode or IMAP connections or double-fire schedules.
+- **Consequences**: Requires one `brew install python@3.12` in T01; eliminates EOL Python workarounds, dual-instance bugs, and late logging retrofits.
+
+---
+
+## ADR-002: Antigravity Engine via `agy acp --sandbox` (JSON-RPC 2.0)
+
+- **Context**: The bot must reuse the user's existing Antigravity login, skills, MCP servers, and connected Google Workspace plugins (`gmail`, `gcalendar`, `gdrive`, `gdocs`, `gsheets`, `gslides`) without a separate `GEMINI_API_KEY`, while supporting streaming, cancellation, persistent sessions, and interactive tool approvals.
+- **Decision**:
+  - Use `agy acp --sandbox` behind `AgyAcpEngine` with strict transport/session separation.
+  - **Subprocess safety & robustness**:
+    - Spawn in its own process group (`start_new_session=True`) with `cwd=workspace/` and scrubbed environment removing `SLACK_*` and `GMAIL_IMAP_*` secrets.
+    - Configure `asyncio.create_subprocess_exec` stream `limit >= 16 MiB` to prevent `LimitOverrunError` on large diffs/tool outputs.
+    - Dispatch reverse `session/request_permission` callbacks in detached `asyncio.Task`s (never blocking the stdout reader loop) so other sessions and `session/cancel` remain responsive.
+    - Clean teardown (`SIGTERM` -> grace -> `SIGKILL` via `os.killpg`), turn idle timeouts, and automatic crash respawn with backoff.
+- **Verified Wire Contract (`T02`, Antigravity ACP Server v1.5.24)**:
+  - Framing: **NDJSON** (one JSON-RPC 2.0 object per newline).
+  - `initialize`: `protocolVersion: 1`, `agentCapabilities.loadSession: true`, `promptCapabilities: {image: true, audio: false, embeddedContext: true}`, `sessionCapabilities: {resume, close, load, list, additionalDirectories, fork}`, `_meta.antigravity.systemPrompt.append: true`.
+  - Concurrent sessions: Single `agy acp --sandbox` process natively multiplexes simultaneous `session/prompt` calls across distinct `sessionId`s (2 concurrent sessions finished in 3.17s, both `end_turn`).
+  - Streaming `session/update`: `agent_message_chunk` (`update.content.text`), `agent_thought_chunk`, `tool_call` / `tool_call_update` (`name`, `kind`, `args`, `title`, `status`, `locations`), `usage_update` (`used`, `size`).
+  - Reverse `session/request_permission`: JSON-RPC `id` may be a **string** (`"1"`) — preserve exact `id` type in response; `params.toolCall` carries `name` (`run_command`, `read_file`, etc.), `kind`, `args`, `rawInput`, `title`; `params.options` provides `[{optionId: "allow", kind: "allow_once"}, {optionId: "deny", kind: "reject_once"}]`.
+  - Cancellation: `session/cancel` notification cleanly interrupts an in-flight turn with `stopReason: "cancelled"`.
+  - Fixtures saved in `tests/fixtures/acp_traces.json`.
+
+---
+
+## ADR-003: Slack Socket Mode (`slack-bolt`), Streaming & Sleep/Wake Watchdog
+
+- **Context**: The bot runs locally on macOS behind NAT with no public URL/tunnel, and must survive Mac lid-close sleep/wake cycles, Slack rate limits, and large Markdown responses.
+- **Decision**:
+  - Implement `SlackEventGateway` (conforming to `EventGateway`, see **ADR-011**) on `slack-bolt` (`AsyncApp` + `AsyncSocketModeHandler`) with version-controlled `slack-app-manifest.yaml` and `docs/slack-setup.md` delivered in `T11` (before Gate 2).
+  - **Event hygiene**: `ack()` immediately before slow turns; emit deterministic `event_id`s deduplicated by `EventBus` SQLite `events`; ignore `bot_id`; explicitly accept `subtype in (None, "file_share")`.
+  - **Streaming & formatting**: Code-fence-aware Markdown -> Slack `mrkdwn` conversion; throttled `chat.update` (default 1.2s); HTTP 429 `Retry-After` backoff; live overflow split >3,500 chars.
+  - **Sleep/Wake Watchdog**: Monotonic-vs-wall-clock sleep/wake detector + periodic WebSocket liveness checks forcing clean reconnect with jittered backoff.
+  - **Controls**: Primary human controls live in the **Slack App Home tab** and popup edit modals (see **ADR-010**); `!` commands (`!help`, `!new`, `!cancel`, `!status`, `!memory`, `!remember`, `!heartbeat`, `!jobs`, `!gateways`, `!pause`, `!resume`) remain available as fast shortcuts.
+
+---
+
+## ADR-004: Session Mapping, Thread Isolation & Context Overflow Policy
+
+- **Decision**:
+  - **Top-level DM**: Maps to `dm:<channel_id>` (continuous until `!new`).
+  - **Threaded reply in DM**: Maps to `thread:<channel_id>:<thread_ts>` if `thread_ts` is a registered proactive/email alert or branched thread; otherwise routes to `dm:<channel_id>`.
+  - **Channel `@mention`**: Always maps to `thread:<channel_id>:<thread_ts>` (follow-up replies in a channel require `@mention` in v1 to avoid broad channel-history scopes).
+  - **Proactive / Email alert target**: Resolves DM channel via `conversations.open(users=SLACK_ALLOWED_USER_ID)` if `SLACK_PROACTIVE_CHANNEL_ID` is unset; binds each posted alert's Slack `ts` to its isolated `agy` session so replying in-thread continues seamlessly with full email/briefing context.
+  - **Context overflow guard**: On DM context-limit error (or configured turn cap), append a concise summary to `workspace/memory/YYYY-MM-DD.md`, roll over to a fresh memory-bootstrapped session, and notify the user.
+
+---
+
+## ADR-005: OpenClaw-Style Markdown Memory + SQLite FTS5 Index
+
+- **Decision**:
+  - Human-editable files under `workspace/`: `SOUL.md`, `USER.md`, `MEMORY.md`, `HEARTBEAT.md`, and atomic append-only `memory/YYYY-MM-DD.md` (`temp file + os.replace`).
+  - **Write ownership**: Agent auto-writes allowed only inside `workspace/memory/`; edits to `SOUL.md`, `USER.md`, `MEMORY.md`, `HEARTBEAT.md` require explicit user approval. Users can also update via `!remember <note>` or Slack App Home modals.
+  - **Bootstrap budgets**: 4,000 chars per file, 12,000 chars total with `[truncated]` markers.
+  - **FTS5 index**: Track `(path, mtime_ns, size)` in `memory_files`; prune deleted/renamed files from `memory_fts`; sanitize/quote queries before `FTS5 MATCH`.
+
+---
+
+## ADR-006: Security Boundary, Secret Hygiene & Interactive Permission Gate
+
+- **Decision**:
+  1. **Mandatory single-user allowlist**: Fail fast on Slack startup if `SLACK_ALLOWED_USER_ID` is empty. Reject all Slack events, App Home views, modal submissions, and button clicks from non-allowlisted users.
+  2. **Secret isolation (macOS Keychain `SecretStore`)**: Never store gateway secrets in plaintext `.env` files (especially under iCloud-synced `~/Documents`). Store the 3 gateway secrets (`slack_bot_token`, `slack_app_token`, `gmail_imap_app_password`) encrypted at rest in macOS Keychain via `keyring` (`service="com.antigravity.bot"`), managed via `agy-bot secrets set|status|delete` with masked `getpass` input. Provide an `InMemorySecretStore` for unit tests. Load secrets into Python daemon memory only for `SlackEventGateway` and `EmailEventGateway`; scrub `SLACK_*` and `GMAIL_IMAP_*` from `agy acp` subprocess env; dynamically redact all loaded secret values in logs; explicitly deny agent reads of `data/bot.db`, `data/bot.lock`, `~/.ssh`, Keychain DBs, and shell invocations of macOS `security` Keychain-read commands.
+  3. **Allowlist-only auto-approval (`sandboxed_confirm`)**: Auto-approve only explicitly allowlisted read/search/fetch tools (outside denied paths) and writes strictly inside `workspace/memory/` (canonicalized via `Path.resolve().is_relative_to(...)` blocking symlink traversal). All other tools default to **Ask**.
+  4. **Unattended event safety (`is_unattended=True`)**: Applies to both scheduled events (`schedule.*`) and external reactive events (`email.received`). `PermissionGate` fails closed on destructive actions and outbound sends (e.g., `gmail mutate send/reply/forward`, calendar invites) while permitting read-only inspection (including safe `<plugin> --version` pre-checks discovered during live Gate 1 `gcalendar` verification, with shell chaining blocked) and safe draft creation (`gmail mutate create-draft` if allowed) — preserving interactive Slack approval for user-initiated DM turns on the shared `agy acp` process.
+  5. **Session allow scope**: `Allow for Session` scoped strictly to `(session_id, exact_tool_name)`, cleared on `!new` and process restart.
+  6. **Fail-closed & idempotent approvals**: Timeout (300s default) fails closed (`reject_once`); duplicate/stale clicks handled idempotently; every decision logged to SQLite `approvals`.
+
+---
+
+## ADR-007: Proactive Heartbeat & Cron Scheduler with Sleep/Wake Misfire Guard
+
+- **Decision**:
+  - Implemented as **`ScheduledEventGateway`** (conforming to `EventGateway`, see **ADR-011**), polling every 30s using timezone-aware local time (`datetime.now().astimezone()`).
+  - **Append-only `job_runs` schema**: `job_runs(id, job_id, scheduled_for, started_at, finished_at, status, summary)` with `UNIQUE(job_id, scheduled_for)` guaranteeing at-most-once cron runs across restarts.
+  - **Overlap lock**: Never emit a new event for `job_id` while a prior run of `job_id` is still in-flight.
+  - **Quiet hours & misfire precedence**: Evaluate `quiet_hours` (with midnight wraparound) first; heartbeats use short `misfire_grace_minutes` (10 min), briefings use wider grace (120 min).
+  - **Strict silence parser (`is_no_action`)**: Suppress Slack delivery ONLY when full normalized response equals `HEARTBEAT_OK` or `NO_ACTION` (optional trailing punctuation), never via substring match.
+  - Drives periodic local maintenance events (attachment TTL cleanup).
+
+---
+
+## ADR-008: Local macOS Process Lifecycle (`launchd` & TCC `~/Documents`)
+
+- **Decision**:
+  - `agy-bot service install|uninstall|status|logs` manages `~/Library/LaunchAgents/com.antigravity.bot.plist` (`RunAtLoad=true`, `KeepAlive=true`, `ThrottleInterval=10`, explicit `PATH`, `LANG=en_US.UTF-8`, `StandardOutPath`/`StandardErrorPath`).
+  - The repository is placed outside `~/Documents` (`~/Development/antigravity-bot`) to avoid macOS TCC `EPERM` friction under `launchd`; `agy_bot/launchd.py` still emits a TCC warning if installed from inside `~/Documents`. Gate 4 (`T23`) runs the live `launchd` smoke test.
+
+---
+
+## ADR-009: Attachment Sandbox Boundary, Download Security & TTL Lifecycle
+
+- **Decision**:
+  - Stage Slack uploads inside `workspace/.attachments/` (verified readable inside `--sandbox` in `T02`, excluded from FTS5 & git).
+  - Stream `url_private_download` via `aiohttp` without forwarding `Authorization: Bearer` across redirects; enforce 25 MiB byte cap and sanitized `uuid4`-prefixed filenames.
+  - Clean up attachments older than 7 days via the scheduled maintenance hook.
+
+---
+
+## ADR-010: Slack App Home Dashboard & Safe Modal Editing
+
+- **Decision**:
+  - Enable `app_home.home_tab_enabled: true` and `app_home_opened` in `slack-app-manifest.yaml` (`T11`), rendered via `views.publish` over Socket Mode (`T15`).
+  - **Dashboard layout**: Live status & **Gateways Health** (`Slack Socket Mode`, `Gmail IMAP IDLE`, `Scheduler`), one-click **Pause/Resume**, **Run Heartbeat Now**, **New DM Session**, modal editors (`views.open` + `view_submission`) for `USER.md`, `MEMORY.md`, and `HEARTBEAT.md`, plus last 5 `job_runs` and `approvals`.
+  - **Strict access control**: Non-allowlisted users see only a minimal restricted notice; all callbacks enforce `allowed_user_ids`.
+  - **No-corruption editing**: Respect Slack's 3,000-char `plain_text_input` cap (full editor `<= 3,000` chars; safe **Append Note** modal + local path when `> 3,000` chars); optimistic concurrency via `expected_mtime_ns` in `private_metadata`; atomic write + immediate FTS5 re-index + App Home refresh.
+
+---
+
+## ADR-011: Unified Event Gateway, Priority EventBus & Gmail IMAP IDLE Watcher
+
+- **Context**: The bot must react cleanly to two classes of triggers — (1) **scheduled events** (heartbeats, cron briefings) and (2) **real-time external events** (Slack messages/interactions, incoming Gmail emails, and future sources) — without coupling `BotCore` to individual transports, without burning LLM tokens when idle, and without letting background events starve interactive chat or trigger prompt-injected outbound actions.
+- **Options Considered for New-Email Detection**:
+  1. **Gmail IMAP IDLE with App Password (`aioimaplib`)** (Chosen) — sub-second push notification (RFC 2177), zero LLM tokens when idle, no Google Cloud project required; `agy`'s already-signed-in Gmail plugin handles deep thread reading and drafting when an email warrants action.
+  2. Direct Gmail API (`users.history.list` via Desktop OAuth) — official REST polling every 60s, zero idle tokens, but requires creating a Google Cloud OAuth app.
+  3. Periodic `agy` poll via Antigravity `gmail` plugin — zero extra credentials, but burns model tokens on empty polls and adds 5–10 min latency.
+- **Decision**:
+  1. **Unified `EventGateway` Protocol**: Every trigger source (`SlackEventGateway`, `ScheduledEventGateway`, `EmailEventGateway`, and any future gateway) implements `start(sink)`, `stop()`, and `health()`, emitting typed `BotEvent(event_id, kind, source, occurred_at, priority, context_key, payload, reply_target, is_unattended)`.
+  2. **Durable `EventBus` & Priority Queue (`agy_bot/events.py`)**:
+     - Persists every ingested event in SQLite `events(event_id PRIMARY KEY, ...)` using `INSERT OR IGNORE` for atomic deduplication across reconnects and Mac sleep/wake.
+     - Dispatches via `asyncio.PriorityQueue` ordered `INTERACTIVE (0) > REALTIME (1) > SCHEDULED (2) > MAINTENANCE (3)` so interactive Slack DMs are never blocked behind email triage or heartbeats.
+  3. **Declarative `EventRouter` (`agy_bot/router.py`, `events.yaml`)**:
+     - Applies deterministic pre-LLM filters (ignore `Auto-Submitted`, `List-Unsubscribe`, `Precedence: bulk|list`, configured `ignore_senders`, and self-sent mail — zero LLM cost).
+     - Enforces `quiet_hours` with optional `vip_senders` bypass.
+     - Wraps untrusted external payloads in explicit `<untrusted_email>...</untrusted_email>` data-only delimiters before passing to `BotCore`.
+     - Suppresses outbound notifications when the agent responds with strict `NO_ACTION` / `HEARTBEAT_OK`.
+  4. **`EmailEventGateway` (`agy_bot/email_gateway.py`)**:
+     - Connects to `imap.gmail.com:993` over TLS using `gmail_imap_user` from `config.yaml` and `gmail_imap_app_password` from macOS Keychain `SecretStore` (strictly isolated from `agy acp` env and redacted in logs).
+     - Tracks `{"uidvalidity": int, "last_uid": int}` in SQLite `gateway_cursors`. On first boot or `UIDVALIDITY` change, initializes watermark to `UIDNEXT - 1` so existing inbox mail never causes an alert flood.
+     - Fetches headers + bounded plain-text preview (<=2,000 chars) strictly with **`BODY.PEEK[...]`** so unread status in Gmail is never altered.
+     - Renews RFC 2177 `IDLE` every 15 minutes (well below Gmail's ~29-minute drop) and hooks into the macOS monotonic-vs-wall-clock sleep/wake detector to reconnect immediately and catch up any UIDs missed during sleep.
+- **Consequences**: Clean, extensible multi-gateway architecture with sub-second email reactivity, zero idle LLM cost, strict prompt-injection containment, and unified deduplication across every trigger source.

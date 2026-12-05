@@ -1,0 +1,435 @@
+"""CLI entrypoint for Antigravity Bot (`init`, `secrets`, `chat`, `run`)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import getpass
+import logging
+import signal
+import sys
+import uuid
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from agy_bot.config import load_app_config
+from agy_bot.core import BotCore
+from agy_bot.db import Database
+from agy_bot.engine import AcpUpdate, AgyAcpEngine
+from agy_bot.events import BotEvent, EventBus, EventKind, EventPriority
+from agy_bot.launchd import LaunchdManager
+from agy_bot.lock import InstanceLockError, SingleInstanceLock
+from agy_bot.logging_setup import setup_logging
+from agy_bot.memory import MemoryStore, atomic_write_text
+from agy_bot.permissions import PermissionDecision, PermissionGate, PermissionRequest
+from agy_bot.runtime import BotRuntime
+from agy_bot.secrets import KeychainSecretStore, SecretKey, SecretStore
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _default_config_files() -> dict[str, str]:
+    files: dict[str, str] = {}
+    for name in ("config.yaml", "schedules.yaml", "events.yaml"):
+        src = _REPO_ROOT / name
+        if src.exists():
+            files[name] = src.read_text(encoding="utf-8")
+    return files
+
+
+async def run_init(base_dir: Path) -> list[Path]:
+    """Safely scaffold missing config and workspace Markdown files without overwriting."""
+    root = base_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    created: list[Path] = []
+
+    for name, content in _default_config_files().items():
+        target = root / name
+        if not target.exists():
+            atomic_write_text(target, content)
+            created.append(target)
+
+    cfg = load_app_config(root)
+    db = Database(cfg.bot.data_dir / "bot.db")
+    await db.initialize()
+    memory = MemoryStore(cfg.bot.workspace_dir, db, cfg.bot.memory)
+    created.extend(memory.init_workspace())
+    await memory.sync_index()
+    return created
+
+
+def handle_secrets_command(
+    args: argparse.Namespace,
+    *,
+    store: SecretStore | None = None,
+    prompt_secret: Callable[[str], str] = getpass.getpass,
+    out: Callable[[str], None] = print,
+) -> int:
+    """Manage macOS Keychain secrets without ever echoing secret values."""
+    secret_store = store or KeychainSecretStore()
+    action = args.secrets_action
+
+    if action == "status":
+        status = secret_store.status()
+        for key, is_set in status.items():
+            out(f"{key.value}: {'SET' if is_set else 'MISSING'}")
+        return 0
+
+    key = SecretKey(args.key)
+    if action == "set":
+        val = prompt_secret(f"Enter value for {key.value} (input hidden): ").strip()
+        if not val:
+            out("Aborted: secret value cannot be empty.")
+            return 1
+        secret_store.set(key, val)
+        out(f"Stored {key.value} securely in macOS Keychain.")
+        return 0
+
+    if action == "delete":
+        removed = secret_store.delete(key)
+        out(
+            f"Deleted {key.value} from macOS Keychain."
+            if removed
+            else f"{key.value} was not set."
+        )
+        return 0
+
+    return 1
+
+
+def handle_service_command(
+    args: argparse.Namespace,
+    *,
+    base_dir: Path,
+    manager: LaunchdManager | None = None,
+    out: Callable[[str], None] = print,
+) -> int:
+    """Manage the macOS launchd LaunchAgent (`install`, `uninstall`, `status`, `logs`)."""
+    cfg = load_app_config(base_dir)
+    mgr = manager or LaunchdManager(
+        base_dir=cfg.base_dir,
+        logs_dir=cfg.bot.data_dir / "logs",
+    )
+    action = args.service_action
+
+    if action == "install":
+        ok, msg = mgr.install()
+        out(msg)
+        return 0 if ok else 1
+
+    if action == "uninstall":
+        ok, msg = mgr.uninstall()
+        out(msg)
+        return 0 if ok else 1
+
+    if action == "status":
+        st = mgr.status()
+        out(f"Service: {mgr.label}")
+        out(f"Installed: {'yes' if st.installed else 'no'} ({st.plist_path})")
+        out(f"Loaded: {'yes' if st.loaded else 'no'} (state={st.state}, pid={st.pid or 'none'})")
+        out(f"Logs dir: {st.logs_dir}")
+        return 0
+
+    if action == "logs":
+        if getattr(args, "follow", False):
+            mgr.follow_logs(lines=args.lines, stderr=args.stderr, out=out)
+            return 0
+        out(mgr.read_logs(lines=args.lines, stderr=args.stderr))
+        return 0
+
+    return 1
+
+
+async def run_chat_repl(
+    base_dir: Path,
+    *,
+    input_fn: Callable[[str], str] = input,
+    output_fn: Callable[[str], None] = print,
+    command_override: list[str] | None = None,
+) -> int:
+    """Run an interactive local dev REPL routed through EventBus -> BotCore."""
+    cfg = load_app_config(base_dir)
+    setup_logging(cfg.bot.data_dir / "logs", level=logging.INFO, console=False)
+
+    db = Database(cfg.bot.data_dir / "bot.db")
+    await db.initialize()
+    memory = MemoryStore(cfg.bot.workspace_dir, db, cfg.bot.memory)
+    memory.init_workspace()
+    await memory.sync_index()
+
+    permissions = PermissionGate(
+        config=cfg.bot.permissions,
+        workspace_dir=cfg.bot.workspace_dir,
+        base_dir=cfg.base_dir,
+        db=db,
+    )
+
+    async def on_prompt(approval_id: str, req: PermissionRequest) -> None:
+        output_fn(f"\n[Approval required] tool={req.tool_name} | {req.summary()}")
+        choice = (
+            await asyncio.to_thread(
+                input_fn, "[y] Approve once / [s] Allow for session / [n] Deny: "
+            )
+        ).strip().lower()
+        if choice == "y":
+            permissions.resolve(approval_id, PermissionDecision.ALLOW_ONCE, decided_by="cli")
+        elif choice == "s":
+            permissions.resolve(approval_id, PermissionDecision.ALLOW_SESSION, decided_by="cli")
+        else:
+            permissions.resolve(approval_id, PermissionDecision.DENY, decided_by="cli")
+
+    permissions.set_handlers(on_prompt=on_prompt)
+
+    engine = AgyAcpEngine(
+        config=cfg.bot.agy,
+        workspace_dir=cfg.bot.workspace_dir,
+        on_permission_request=permissions.handle_request,
+        command_override=command_override,
+    )
+    core = BotCore(config=cfg, db=db, memory=memory, engine=engine, permissions=permissions)
+    bus = EventBus(db)
+
+    async def stream_chunk(upd: AcpUpdate) -> None:
+        if upd.kind == "agent_message_chunk" and upd.text:
+            sys.stdout.write(upd.text)
+            sys.stdout.flush()
+
+    async def dispatch_event(event: BotEvent):
+        return await core.handle_event(event, on_update=stream_chunk)
+
+    await bus.start(dispatch_event)
+    output_fn("Antigravity Bot local dev chat ready. Type !help for commands, Ctrl-D to exit.")
+    try:
+        while True:
+            try:
+                line = await asyncio.to_thread(input_fn, "\nyou> ")
+            except EOFError:
+                break
+            text = line.strip()
+            if not text:
+                continue
+            if text in ("/quit", "/exit"):
+                break
+            event = BotEvent(
+                event_id=f"cli:{uuid.uuid4().hex}",
+                kind=EventKind.MESSAGE_RECEIVED,
+                source="cli",
+                priority=EventPriority.INTERACTIVE,
+                context_key="cli:local",
+                payload={"text": text},
+            )
+            resp = await bus.publish_and_wait(event)
+            if resp is not None:
+                if resp.is_command:
+                    output_fn(resp.text)
+                else:
+                    output_fn("")  # newline after streamed response
+    finally:
+        await bus.stop()
+        await engine.close()
+    return 0
+
+
+async def run_heartbeat_once(
+    base_dir: Path,
+    *,
+    output_fn: Callable[[str], None] = print,
+    command_override: list[str] | None = None,
+) -> int:
+    """Execute one unattended heartbeat check against HEARTBEAT.md and print the result."""
+    cfg = load_app_config(base_dir)
+    setup_logging(cfg.bot.data_dir / "logs", level=logging.INFO, console=False)
+
+    db = Database(cfg.bot.data_dir / "bot.db")
+    await db.initialize()
+    memory = MemoryStore(cfg.bot.workspace_dir, db, cfg.bot.memory)
+    memory.init_workspace()
+    await memory.sync_index()
+
+    permissions = PermissionGate(
+        config=cfg.bot.permissions,
+        workspace_dir=cfg.bot.workspace_dir,
+        base_dir=cfg.base_dir,
+        db=db,
+    )
+    engine = AgyAcpEngine(
+        config=cfg.bot.agy,
+        workspace_dir=cfg.bot.workspace_dir,
+        on_permission_request=permissions.handle_request,
+        command_override=command_override,
+    )
+    core = BotCore(config=cfg, db=db, memory=memory, engine=engine, permissions=permissions)
+
+    hb_path = cfg.bot.workspace_dir / "HEARTBEAT.md"
+    checklist = (
+        hb_path.read_text(encoding="utf-8", errors="replace").strip()
+        if hb_path.exists()
+        else "Check for any urgent items needing attention."
+    )
+    prompt = (
+        "Periodic proactive heartbeat check. Review the checklist below.\n"
+        "If nothing requires my attention right now, reply strictly with `HEARTBEAT_OK`.\n"
+        "Otherwise, provide a brief, scannable Slack update.\n\n"
+        f"{checklist}"
+    )
+    slot_id = f"cli:{uuid.uuid4().hex[:8]}"
+    run_id = await db.try_start_job_run("heartbeat", slot_id)
+    try:
+        resp = await core.run_isolated_unattended(
+            context_key=f"job:heartbeat:{slot_id}",
+            prompt=prompt,
+        )
+        if resp.suppressed:
+            if run_id is not None:
+                await db.finish_job_run(run_id, "no_action", "Suppressed (HEARTBEAT_OK)")
+            output_fn("HEARTBEAT_OK (silent — nothing needs attention right now)")
+        else:
+            if run_id is not None:
+                await db.finish_job_run(
+                    run_id, "delivered", resp.text.strip().replace("\n", " ")[:240]
+                )
+            output_fn(resp.text)
+        return 0
+    except Exception as exc:
+        if run_id is not None:
+            await db.finish_job_run(run_id, "failed", str(exc)[:240])
+        raise
+    finally:
+        await engine.close()
+
+
+async def run_daemon(
+    base_dir: Path,
+    *,
+    store: SecretStore | None = None,
+    stop_event: asyncio.Event | None = None,
+    start_gateways: bool = True,
+) -> int:
+    """Run the bot daemon with single-instance lock, redacted logs, and graceful shutdown."""
+    cfg = load_app_config(base_dir, require_slack_allowlist=start_gateways)
+    secret_store = store or KeychainSecretStore()
+    loaded_secrets = secret_store.all_values()
+
+    lock = SingleInstanceLock(cfg.bot.data_dir / "bot.lock")
+    try:
+        lock.acquire()
+    except InstanceLockError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    logger, _ = setup_logging(
+        cfg.bot.data_dir / "logs",
+        level=logging.INFO,
+        secret_values=loaded_secrets,
+        console=True,
+    )
+
+    db = Database(cfg.bot.data_dir / "bot.db")
+    await db.initialize()
+
+    runtime: BotRuntime | None = None
+    if start_gateways:
+        runtime = BotRuntime.build(config=cfg, secrets=secret_store, db=db)
+    else:
+        memory = MemoryStore(cfg.bot.workspace_dir, db, cfg.bot.memory)
+        memory.init_workspace()
+        await memory.sync_index()
+
+    shutdown = stop_event or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(sig, shutdown.set)
+
+    logger.info("Antigravity Bot daemon initialized (lock=%s)", lock.lock_path)
+    try:
+        if runtime is not None:
+            await runtime.start()
+        await shutdown.wait()
+    finally:
+        logger.info("Shutting down Antigravity Bot daemon")
+        if runtime is not None:
+            await runtime.stop()
+        lock.release()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agy-bot",
+        description="Local always-on macOS Slack assistant powered by Antigravity",
+    )
+    parser.add_argument(
+        "--dir",
+        type=Path,
+        default=Path.cwd(),
+        help="Project root directory containing config.yaml (default: current directory)",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("init", help="Scaffold workspace Markdown files and default YAML configs")
+    sub.add_parser("chat", help="Start local dev terminal REPL routed through EventBus -> BotCore")
+    sub.add_parser("run", help="Start the Antigravity Bot daemon")
+
+    hb = sub.add_parser("heartbeat", help="Run an immediate unattended heartbeat check")
+    hb.add_argument(
+        "--now",
+        action="store_true",
+        default=True,
+        help="Run a single heartbeat check immediately (default)",
+    )
+
+    sec = sub.add_parser("secrets", help="Manage gateway secrets securely in macOS Keychain")
+    sec_sub = sec.add_subparsers(dest="secrets_action", required=True)
+    sec_sub.add_parser("status", help="Show which secrets are SET or MISSING (never prints values)")
+    sec_set = sec_sub.add_parser("set", help="Store a secret in macOS Keychain (masked prompt)")
+    sec_set.add_argument("key", choices=[k.value for k in SecretKey])
+    sec_del = sec_sub.add_parser("delete", help="Remove a secret from macOS Keychain")
+    sec_del.add_argument("key", choices=[k.value for k in SecretKey])
+
+    svc = sub.add_parser("service", help="Manage the macOS launchd LaunchAgent")
+    svc_sub = svc.add_subparsers(dest="service_action", required=True)
+    svc_sub.add_parser("install", help="Write plist and bootstrap the LaunchAgent")
+    svc_sub.add_parser("uninstall", help="Boot out and remove the LaunchAgent plist")
+    svc_sub.add_parser("status", help="Show LaunchAgent install and running status")
+    svc_logs = svc_sub.add_parser("logs", help="Show recent daemon logs")
+    svc_logs.add_argument("-n", "--lines", type=int, default=50, help="Lines to show (default 50)")
+    svc_logs.add_argument("-f", "--follow", action="store_true", help="Follow appended log lines")
+    svc_logs.add_argument(
+        "--stderr", action="store_true", help="Read launchd.stderr.log instead of bot.log"
+    )
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "init":
+        created = asyncio.run(run_init(args.dir))
+        if created:
+            print("Initialized files:")
+            for p in created:
+                print(f"  - {p}")
+        else:
+            print("Workspace and config files already initialized.")
+        return 0
+
+    if args.command == "secrets":
+        return handle_secrets_command(args)
+
+    if args.command == "chat":
+        return asyncio.run(run_chat_repl(args.dir))
+
+    if args.command == "run":
+        return asyncio.run(run_daemon(args.dir))
+
+    if args.command == "heartbeat":
+        return asyncio.run(run_heartbeat_once(args.dir))
+
+    if args.command == "service":
+        return handle_service_command(args, base_dir=args.dir)
+
+    return 1
