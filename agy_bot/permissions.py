@@ -36,10 +36,11 @@ _UNATTENDED_BLOCKED_SHELL_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _SHELL_CHAIN_RE = re.compile(r"[;&|`]|(\$\()")
 _UNATTENDED_SAFE_READONLY_CMD_RE = re.compile(
-    r"^\s*(?:(?:/Users/[^/\s]+/\.gemini/config/plugins/"
+    r"^\s*(?:AGY_ACCOUNT=[a-zA-Z0-9._-]+\s+)?"
+    r"(?:(?:/Users/[^/\s]+/\.gemini/config/plugins/"
     r"(?:gmail|gcalendar|gdrive|gdocs|gsheets|gslides)/skills/[^/\s]+/scripts/)?"
-    r"(?:gmail|gcalendar|gdrive|gdocs|gsheets|gslides)\s+--version\s*$"
-    r"|(?:gmail|gcalendar|gdrive|gdocs|gsheets|gslides)\s+readonly\b)"
+    r"(?:gmail|gcalendar|gdrive|gdocs|gsheets|gslides)\s+"
+    r"(?:--version\s*$|readonly\b))"
 )
 _UNATTENDED_SAFE_DRAFT_CMD_RE = re.compile(r"^\s*gmail\s+mutate\s+create-draft\b")
 

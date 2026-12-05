@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime
 
 from agy_bot.config import AppConfig
 from agy_bot.db import Database
@@ -135,7 +136,20 @@ class BotCore:
         session_id = await self.engine.new_session()
         await self.db.upsert_session(context_key, session_id)
         bootstrap = await self.memory.build_bootstrap_context(prompt)
-        full_prompt = self._compose_bootstrap_prompt(bootstrap, prompt)
+        now_local = datetime.now().astimezone().strftime("%A, %Y-%m-%d %H:%M %Z")
+        unattended_preamble = (
+            f"Current local time: {now_local}\n"
+            "Unattended execution rules:\n"
+            "- Do NOT run arbitrary shell commands (like `date`, `ls`, `cat`) or chain shell "
+            "commands with `;`, `&&`, `||`, or `|`.\n"
+            "- Workspace memory files are already included above; use built-in read tools "
+            "(`read_file`, `list_directory`) if you need another workspace file.\n"
+            "- For Google Workspace checks, call read-only plugin CLIs directly one command "
+            "at a time (e.g. `gmail readonly ...`, `gcalendar readonly ...`).\n"
+            "- Never send emails or modify external state while unattended.\n\n"
+            f"{prompt}"
+        )
+        full_prompt = self._compose_bootstrap_prompt(bootstrap, unattended_preamble)
         result = await self.engine.prompt(
             session_id,
             full_prompt,

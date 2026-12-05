@@ -6,9 +6,9 @@ venv/
 .env
 .env.*
 
-# Runtime state, logs, locks, and staged attachments
+# Runtime state, personal workspace memory, logs, locks, and staged attachments
 data/
-workspace/.attachments/
+workspace/
 
 # Python caches & build artifacts
 __pycache__/

@@ -249,7 +249,16 @@ class BotRuntime:
                     )
                 return resp
 
-            if self.slack is not None and resp.text.strip():
+            if not resp.text.strip():
+                if run_id is not None:
+                    await self.db.finish_job_run(
+                        int(run_id),
+                        "failed",
+                        f"Empty response (stop_reason={resp.stop_reason})",
+                    )
+                return resp
+
+            if self.slack is not None:
                 posted_ch, posted_ts = await self._post_proactive_to_slack(event, resp.text)
                 if posted_ts and resp.session_id:
                     await self.db.upsert_session(

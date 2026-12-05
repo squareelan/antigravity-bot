@@ -270,3 +270,14 @@ async def test_cli_heartbeat_once_silent_and_actionable(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert any("Check flight confirmation" in line for line in out_alert)
+
+    # Empty/cancelled response fails cleanly rather than falsely marking delivered
+    (ws / "HEARTBEAT.md").write_text("FORCE_EMPTY", encoding="utf-8")
+    out_empty: list[str] = []
+    rc_empty = await run_heartbeat_once(
+        tmp_path,
+        output_fn=out_empty.append,
+        command_override=[sys.executable, "-u", str(FAKE_ACP_SCRIPT)],
+    )
+    assert rc_empty == 1
+    assert any("Empty response" in line for line in out_empty)

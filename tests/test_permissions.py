@@ -183,6 +183,18 @@ async def test_unattended_guard_blocks_email_send_and_allows_readonly_and_draft(
     )
     assert gate.evaluate_policy(chained_req)[0] == PolicyAction.DENY
 
+    acct_readonly_req = PermissionRequest(
+        request_id="2b",
+        session_id="s_email",
+        tool_name="run_command",
+        tool_kind="execute",
+        tool_title="Account readonly",
+        args={"CommandLine": "AGY_ACCOUNT=work gmail readonly search is:unread --max 5"},
+        options=DEFAULT_OPTIONS,
+        is_unattended=True,
+    )
+    assert gate.evaluate_policy(acct_readonly_req)[0] == PolicyAction.ALLOW
+
     readonly_req = PermissionRequest(
         request_id="3",
         session_id="s_email",

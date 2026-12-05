@@ -149,6 +149,10 @@ class FakeAcpServer:
                 self._emit_end(req_id, "end_turn")
                 return
 
+            if "FORCE_EMPTY" in text:
+                self._emit_end(req_id, "cancelled")
+                return
+
             if "FORCE_HEARTBEAT_OK" in text:
                 self._emit_chunk(sid, "HEARTBEAT_OK")
                 self._emit_end(req_id, "end_turn")

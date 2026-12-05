@@ -284,12 +284,18 @@ async def run_heartbeat_once(
             if run_id is not None:
                 await db.finish_job_run(run_id, "no_action", "Suppressed (HEARTBEAT_OK)")
             output_fn("HEARTBEAT_OK (silent — nothing needs attention right now)")
-        else:
+            return 0
+        if not resp.text.strip():
+            msg = f"Empty response (stop_reason={resp.stop_reason})"
             if run_id is not None:
-                await db.finish_job_run(
-                    run_id, "delivered", resp.text.strip().replace("\n", " ")[:240]
-                )
-            output_fn(resp.text)
+                await db.finish_job_run(run_id, "failed", msg)
+            output_fn(f"Heartbeat did not complete: {msg}")
+            return 1
+        if run_id is not None:
+            await db.finish_job_run(
+                run_id, "delivered", resp.text.strip().replace("\n", " ")[:240]
+            )
+        output_fn(resp.text)
         return 0
     except Exception as exc:
         if run_id is not None:
