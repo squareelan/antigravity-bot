@@ -1,0 +1,23 @@
+# Virtual environments
+.venv/
+venv/
+
+# Secrets (never commit; secrets belong in macOS Keychain)
+.env
+.env.*
+
+# Runtime state, logs, locks, and staged attachments
+data/
+workspace/.attachments/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# macOS metadata
+.DS_Store

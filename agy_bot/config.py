@@ -1,0 +1,278 @@
+"""Typed YAML configuration loading and validation for Antigravity Bot."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from croniter import croniter
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class AgyConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    binary: Path = Field(default_factory=lambda: Path("~/.local/bin/agy").expanduser())
+    sandbox: bool = True
+    extra_dirs: list[Path] = Field(default_factory=list)
+    turn_timeout_seconds: int = Field(default=600, ge=10, le=3600)
+    stream_limit_bytes: int = Field(default=16 * 1024 * 1024, ge=1024 * 1024)
+
+    @field_validator("binary", mode="after")
+    @classmethod
+    def _expand_binary(cls, value: Path) -> Path:
+        return value.expanduser()
+
+
+class PermissionsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["sandboxed_confirm", "strict", "autonomous"] = "sandboxed_confirm"
+    approval_timeout_seconds: int = Field(default=300, ge=1, le=3600)
+    auto_approve_read_tools: list[str] = Field(
+        default_factory=lambda: [
+            "read_file",
+            "view_file",
+            "list_directory",
+            "search_directory",
+            "find_file",
+            "search_web",
+            "read_url_content",
+        ]
+    )
+    denied_path_patterns: list[str] = Field(
+        default_factory=lambda: [
+            ".env",
+            ".env.*",
+            "data/bot.db",
+            "data/bot.db-*",
+            "data/bot.lock",
+            ".ssh",
+            "Library/Keychains",
+        ]
+    )
+    unattended_allow_drafts: bool = True
+
+
+class SlackConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    allowed_user_ids: list[str] = Field(default_factory=list)
+    proactive_channel_id: str = ""
+    stream_update_interval_sec: float = Field(default=1.2, ge=0.2, le=10.0)
+    max_chunk_chars: int = Field(default=3500, ge=500, le=3900)
+    watchdog_interval_sec: float = Field(default=30.0, ge=5.0, le=300.0)
+
+    @field_validator("allowed_user_ids")
+    @classmethod
+    def _strip_user_ids(cls, values: list[str]) -> list[str]:
+        cleaned = [v.strip() for v in values if v and v.strip()]
+        return list(dict.fromkeys(cleaned))
+
+
+class EmailGatewayConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    imap_host: str = "imap.gmail.com"
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    imap_user: str = ""
+    mailbox: str = "INBOX"
+    idle_renew_minutes: int = Field(default=15, ge=1, le=28)
+    max_preview_chars: int = Field(default=2000, ge=200, le=10000)
+
+    @model_validator(mode="after")
+    def _validate_enabled_user(self) -> EmailGatewayConfig:
+        if self.enabled and not self.imap_user.strip():
+            raise ValueError("email.imap_user must be set when email.enabled is true")
+        return self
+
+
+class MemoryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_chars_per_file: int = Field(default=4000, ge=500, le=50000)
+    max_total_bootstrap_chars: int = Field(default=12000, ge=1000, le=100000)
+    attachment_ttl_days: int = Field(default=7, ge=1, le=365)
+    max_attachment_bytes: int = Field(default=25 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+
+
+class BotConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agy: AgyConfig = Field(default_factory=AgyConfig)
+    workspace_dir: Path = Path("./workspace")
+    data_dir: Path = Path("./data")
+    permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
+    slack: SlackConfig = Field(default_factory=SlackConfig)
+    email: EmailGatewayConfig = Field(default_factory=EmailGatewayConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+
+    def resolve_paths(self, base_dir: Path) -> BotConfig:
+        base = base_dir.resolve()
+        workspace = (
+            self.workspace_dir
+            if self.workspace_dir.is_absolute()
+            else (base / self.workspace_dir)
+        ).resolve()
+        data = (
+            self.data_dir if self.data_dir.is_absolute() else (base / self.data_dir)
+        ).resolve()
+        extra_dirs = [
+            (p if p.is_absolute() else (base / p)).resolve() for p in self.agy.extra_dirs
+        ]
+        return self.model_copy(
+            update={
+                "workspace_dir": workspace,
+                "data_dir": data,
+                "agy": self.agy.model_copy(update={"extra_dirs": extra_dirs}),
+            }
+        )
+
+    def require_slack_allowlist(self) -> None:
+        if self.slack.enabled and not self.slack.allowed_user_ids:
+            raise ValueError(
+                "slack.allowed_user_ids cannot be empty when Slack mode is enabled. "
+                "Add your Slack member ID (e.g. U0123456789) to config.yaml."
+            )
+
+
+class QuietHoursConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    start: str = "22:00"
+    end: str = "08:00"
+
+    @field_validator("start", "end")
+    @classmethod
+    def _validate_hhmm(cls, value: str) -> str:
+        if not _HHMM_RE.match(value):
+            raise ValueError(f"Expected 24-hour HH:MM time, got {value!r}")
+        return value
+
+
+class HeartbeatConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    interval_minutes: int = Field(default=30, ge=1, le=1440)
+    misfire_grace_minutes: int = Field(default=10, ge=1, le=1440)
+
+
+class MaintenanceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    interval_minutes: int = Field(default=360, ge=5, le=10080)
+
+
+class CronJobConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9_-]+$")
+    enabled: bool = True
+    cron: str
+    misfire_grace_minutes: int = Field(default=120, ge=1, le=1440)
+    prompt: str = Field(min_length=1)
+
+    @field_validator("cron")
+    @classmethod
+    def _validate_cron(cls, value: str) -> str:
+        if not croniter.is_valid(value):
+            raise ValueError(f"Invalid cron expression: {value!r}")
+        return value
+
+
+class SchedulesConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    quiet_hours: QuietHoursConfig = Field(default_factory=QuietHoursConfig)
+    heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
+    maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
+    jobs: list[CronJobConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _unique_job_ids(self) -> SchedulesConfig:
+        seen: set[str] = set()
+        for job in self.jobs:
+            if job.id in seen:
+                raise ValueError(f"Duplicate scheduled job id: {job.id!r}")
+            seen.add(job.id)
+        return self
+
+
+class EmailFilterConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    skip_bulk_and_lists: bool = True
+    skip_self_sent: bool = True
+    ignore_senders: list[str] = Field(default_factory=list)
+    vip_senders: list[str] = Field(default_factory=list)
+
+
+class EventRouteConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    respect_quiet_hours: bool = True
+    allow_vip_during_quiet_hours: bool = True
+    silence_tokens: list[str] = Field(default_factory=lambda: ["NO_ACTION", "HEARTBEAT_OK"])
+    prompt_template: str = Field(min_length=1)
+
+
+class EventsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email_filters: EmailFilterConfig = Field(default_factory=EmailFilterConfig)
+    routes: dict[str, EventRouteConfig] = Field(default_factory=dict)
+
+
+class AppConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_dir: Path
+    bot: BotConfig
+    schedules: SchedulesConfig
+    events: EventsConfig
+
+
+def _load_yaml_dict(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected YAML mapping in {path}, got {type(raw).__name__}")
+    return raw
+
+
+def load_app_config(
+    base_dir: Path,
+    *,
+    require_slack_allowlist: bool = False,
+) -> AppConfig:
+    """Load and validate config.yaml, schedules.yaml, and events.yaml."""
+    root = base_dir.resolve()
+    bot_raw = _load_yaml_dict(root / "config.yaml")
+    schedules_raw = _load_yaml_dict(root / "schedules.yaml")
+    events_raw = _load_yaml_dict(root / "events.yaml")
+
+    bot = BotConfig.model_validate(bot_raw).resolve_paths(root)
+    if require_slack_allowlist:
+        bot.require_slack_allowlist()
+
+    schedules = SchedulesConfig.model_validate(schedules_raw)
+    events = EventsConfig.model_validate(events_raw)
+
+    return AppConfig(
+        base_dir=root,
+        bot=bot,
+        schedules=schedules,
+        events=events,
+    )

@@ -1,0 +1,913 @@
+{
+  "binary": "~/.local/bin/agy",
+  "framing": "ndjson",
+  "initialize": {
+    "jsonrpc": "2.0",
+    "result": {
+      "protocolVersion": 1,
+      "agentCapabilities": {
+        "loadSession": true,
+        "load_session": true,
+        "promptCapabilities": {
+          "image": true,
+          "audio": false,
+          "embeddedContext": true
+        },
+        "sessionCapabilities": {
+          "resume": {},
+          "close": {},
+          "load": {},
+          "list": {},
+          "additionalDirectories": {},
+          "fork": {}
+        },
+        "session_capabilities": {
+          "resume": {},
+          "close": {},
+          "load": {},
+          "list": {},
+          "additionalDirectories": {},
+          "fork": {}
+        },
+        "auth": {
+          "logout": {}
+        },
+        "_meta": {
+          "antigravity": {
+            "tier": true,
+            "systemPrompt": {
+              "append": true
+            }
+          }
+        }
+      },
+      "agentInfo": {
+        "name": "Antigravity ACP Server",
+        "version": "1.5.24"
+      },
+      "authMethods": [
+        {
+          "id": "oauth-personal",
+          "name": "Log in with Google",
+          "description": "Log in with your Google account"
+        },
+        {
+          "id": "oauth-business",
+          "name": "Log in with Gemini Enterprise",
+          "description": "Log in with your Gemini Enterprise account"
+        },
+        {
+          "id": "gemini-api-key",
+          "name": "Gemini API key",
+          "description": "Use an API key with Gemini Developer API"
+        },
+        {
+          "id": "agent-platform",
+          "name": "Gemini Enterprise Agent Platform",
+          "description": "Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"
+        }
+      ]
+    },
+    "id": 1
+  },
+  "session_new": {
+    "jsonrpc": "2.0",
+    "result": {
+      "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+      "models": {
+        "availableModels": [
+          {
+            "modelId": "gemini-4-neon-high",
+            "name": "Gemini 4 Neon (High)"
+          },
+          {
+            "modelId": "gemini-4-neon-xhigh",
+            "name": "Gemini 4 Neon (XHigh)"
+          },
+          {
+            "modelId": "gemini-4-neon-medium",
+            "name": "Gemini 4 Neon (Medium)"
+          },
+          {
+            "modelId": "gemini-4-neon-low",
+            "name": "Gemini 4 Neon (Low)"
+          },
+          {
+            "modelId": "gemini-4-carbon-medium",
+            "name": "Gemini 4 Carbon (Medium)"
+          },
+          {
+            "modelId": "gemini-4-carbon-high",
+            "name": "Gemini 4 Carbon (High)"
+          },
+          {
+            "modelId": "gemini-4-carbon-low",
+            "name": "Gemini 4 Carbon (Low)"
+          },
+          {
+            "modelId": "gemini-4-hydrogen-high",
+            "name": "Gemini 4 Hydrogen (High)"
+          },
+          {
+            "modelId": "gemini-4-hydrogen-xhigh",
+            "name": "Gemini 4 Hydrogen (XHigh)"
+          },
+          {
+            "modelId": "gemini-4-hydrogen-medium",
+            "name": "Gemini 4 Hydrogen (Medium)"
+          },
+          {
+            "modelId": "gemini-4-hydrogen-low",
+            "name": "Gemini 4 Hydrogen (Low)"
+          },
+          {
+            "modelId": "gemini-pro-orchestrator-neon",
+            "name": "Orchestrator (Neon)"
+          },
+          {
+            "modelId": "gemini-pro-orchestrator",
+            "name": "Orchestrator (Carbon)"
+          },
+          {
+            "modelId": "gemini-pro-orchestrator-argon",
+            "name": "Orchestrator (Argon)"
+          },
+          {
+            "modelId": "claude-opus-5-5-low",
+            "name": "Claude Opus 5.5 (Low)"
+          },
+          {
+            "modelId": "claude-opus-5-5-medium",
+            "name": "Claude Opus 5.5 (Medium)"
+          },
+          {
+            "modelId": "claude-opus-5-5-high",
+            "name": "Claude Opus 5.5 (High)"
+          },
+          {
+            "modelId": "claude-sonnet-5-5-low",
+            "name": "Claude Sonnet 5.5 (Low)"
+          },
+          {
+            "modelId": "claude-sonnet-5-5-medium",
+            "name": "Claude Sonnet 5.5 (Medium)"
+          },
+          {
+            "modelId": "claude-sonnet-5-5-high",
+            "name": "Claude Sonnet 5.5 (High)"
+          }
+        ],
+        "currentModelId": "gemini-4-neon-high"
+      },
+      "modes": {
+        "currentModeId": "default",
+        "availableModes": [
+          {
+            "id": "default",
+            "name": "Default",
+            "description": "Ask before edits and commands, per your permission settings."
+          },
+          {
+            "id": "accept-edits",
+            "name": "Accept edits",
+            "description": "Approve file edits in the workspace without asking."
+          },
+          {
+            "id": "auto",
+            "name": "Auto",
+            "description": "Approve edits and safe commands; ask before irreversible actions."
+          },
+          {
+            "id": "plan",
+            "name": "Plan",
+            "description": "Plan carefully before executing a task."
+          }
+        ]
+      },
+      "configOptions": [
+        {
+          "id": "model",
+          "name": "Model",
+          "category": "model",
+          "type": "select",
+          "currentValue": "gemini-4-neon",
+          "options": [
+            {
+              "value": "gemini-4-neon",
+              "name": "Gemini 4 Neon"
+            },
+            {
+              "value": "gemini-4-carbon",
+              "name": "Gemini 4 Carbon"
+            },
+            {
+              "value": "gemini-4-hydrogen",
+              "name": "Gemini 4 Hydrogen"
+            },
+            {
+              "value": "gemini-pro-orchestrator-neon",
+              "name": "Orchestrator (Neon)"
+            },
+            {
+              "value": "gemini-pro-orchestrator",
+              "name": "Orchestrator (Carbon)"
+            },
+            {
+              "value": "gemini-pro-orchestrator-argon",
+              "name": "Orchestrator (Argon)"
+            },
+            {
+              "value": "claude-opus-5-5",
+              "name": "Claude Opus 5.5"
+            },
+            {
+              "value": "claude-sonnet-5-5",
+              "name": "Claude Sonnet 5.5"
+            }
+          ]
+        },
+        {
+          "id": "thought_level",
+          "name": "Thinking Level",
+          "category": "thought_level",
+          "type": "select",
+          "currentValue": "high",
+          "options": [
+            {
+              "value": "low",
+              "name": "Low"
+            },
+            {
+              "value": "medium",
+              "name": "Medium"
+            },
+            {
+              "value": "high",
+              "name": "High"
+            },
+            {
+              "value": "xhigh",
+              "name": "Extra"
+            }
+          ]
+        },
+        {
+          "id": "mode",
+          "name": "Mode",
+          "category": "mode",
+          "type": "select",
+          "currentValue": "default",
+          "options": [
+            {
+              "value": "default",
+              "name": "Default",
+              "description": "Ask before edits and commands, per your permission settings."
+            },
+            {
+              "value": "accept-edits",
+              "name": "Accept edits",
+              "description": "Approve file edits in the workspace without asking."
+            },
+            {
+              "value": "auto",
+              "name": "Auto",
+              "description": "Approve edits and safe commands; ask before irreversible actions."
+            },
+            {
+              "value": "plan",
+              "name": "Plan",
+              "description": "Plan carefully before executing a task."
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "antigravity": {
+          "tier": {
+            "name": "Google AI Pro",
+            "id": "g1-pro-tier",
+            "upgradeUri": "https://antigravity.google/g1-upgrade"
+          }
+        }
+      }
+    },
+    "id": 2
+  },
+  "prompt_read_attachment": {
+    "jsonrpc": "2.0",
+    "result": {
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 29002,
+        "outputTokens": 275,
+        "cachedReadTokens": 0,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 192,
+        "totalTokens": 29277
+      }
+    },
+    "id": 3
+  },
+  "sample_updates_count": 9,
+  "sample_updates_types": [
+    "agent_message_chunk",
+    "agent_thought_chunk",
+    "available_commands_update",
+    "session_info_update",
+    "tool_call",
+    "tool_call_update",
+    "usage_update"
+  ],
+  "sample_updates_by_type": {
+    "available_commands_update": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "goal",
+              "description": "Run until the specified goal is completely finished."
+            },
+            {
+              "name": "compact",
+              "description": "Compact the conversation now (summarize history to free up the context window)."
+            },
+            {
+              "name": "schedule",
+              "description": "Run an instruction on a recurring schedule or as a one-time timer."
+            },
+            {
+              "name": "browser",
+              "description": "Invoke a browser agent for web tasks."
+            },
+            {
+              "name": "plan",
+              "description": "Plan carefully before executing a task."
+            },
+            {
+              "name": "grill-me",
+              "description": "Interview me to align on a plan."
+            },
+            {
+              "name": "teamwork",
+              "description": "Invoke a team of agents to autonomously tackle large projects."
+            },
+            {
+              "name": "learn",
+              "description": "Reflect on recent successes or corrections to capture reusable skills or rules."
+            },
+            {
+              "name": "boost",
+              "description": "Invoke the Boost multi-agent orchestrator for complex tasks."
+            },
+            {
+              "name": "agent-export",
+              "description": "Export the active agent's skills, plugins, instructions, settings and integrations to a named destination agent. Refresh a local inventory and verify each migrated capability in the destination."
+            },
+            {
+              "name": "agy-customizations",
+              "description": "Comprehensive guide and reference for the Antigravity Customization System. Use to explain how customizations work, their loading priority, discovery mechanisms, and to guide the creation of skills, rules, plugins, hooks, and MCP servers."
+            },
+            {
+              "name": "ai-agentic-daily",
+              "description": "Research, curate, and generate a daily HTML newsletter about AI and agentic workflows, including technical forums, influential practitioners on X, and analysis of trending GitHub repositories. Use for daily editions and updates to this newsletter."
+            },
+            {
+              "name": "antigravity-guide",
+              "description": "Provides a comprehensive guide, quick reference, and sitemap for Google Antigravity (AGY), including the Antigravity CLI (agy), Antigravity 2.0, Antigravity IDE, Python SDK, slash commands, keybindings, and customizations (skills, rules, MCP, sidecars). Activate this skill when the user asks questions about how to use, configure, or customize Antigravity, AGY, the agy CLI, the Antigravity IDE, or Antigravity 2.0."
+            },
+            {
+              "name": "dual-plugin-install",
+              "description": "Install a newly requested plugin in both Codex and OpenCode when the plugin supports both hosts. Use for plugin installation or setup requests that should stay synchronized across these two hosts."
+            },
+            {
+              "name": "engineering-workflow",
+              "description": "Guide substantive software tasks through goals, requirements, architecture, Linear task-graph planning, quality-first execution, and handoff with independent checkpoint review, mid-execution integration/E2E gates, living architecture decision tracking, multi-agent orchestration, and human approval. Use for engineering plans, features, fixes, refactors, investigations, and resumed work. Honor planning-only or review-only scope. Skip standalone factual questions and trivial one-step edits unless explicitly invoked."
+            },
+            {
+              "name": "gcalendar",
+              "description": "Read, create, and manage Google Calendar events. Use when the user shares a calendar.google.com URL, asks what is on their schedule, wants an event found, created, updated, deleted, or moved, wants to RSVP, wants free/busy or scheduling conflicts checked before proposing a time, wants focus time or an out-of-office block created, wants an event quick-added from a phrase or imported from an ICS file, or wants to know where someone is working from and which timezone they are in. Don't use for Gmail, Chat, or Tasks."
+            },
+            {
+              "name": "gdocs",
+              "description": "Read, create, edit, and manage Google Docs. Use when the user shares a docs.google.com URL, asks to summarize or extract content from a doc, wants a doc drafted, edited, formatted, or commented on, wants tables, images, or smart chips inserted, wants markdown imported or synchronized with a doc, or wants a doc exported. Requires a known document ID \u2014 to find documents, use the gdrive skill from the Google Drive plugin; if it isn't installed, ask the user for the doc link. Don't use for Google Sheets, Slides, or Drive file management."
+            },
+            {
+              "name": "gdrive",
+              "description": "Browse, search, and manage Google Drive files and folders. Use when the user shares a drive.google.com URL, asks what is in a folder, wants a file found, downloaded, uploaded, updated in place, moved, copied, or renamed, wants a Google file exported to PDF, Markdown, or CSV, wants comments read or added, or wants sharing and permissions checked or changed. Don't use for editing the contents of a Doc, Sheet, or Slides deck."
+            },
+            {
+              "name": "gemini-api-cli",
+              "description": "Call the Gemini API from the shell with gemini-api. Use for media generation (images, TTS, music, video), file and YouTube analysis, audio/video transcription, Deep Research, and sandboxed agents."
+            },
+            {
+              "name": "gemini-api-dev",
+              "description": "Use this skill when writing code that calls the Gemini API for text generation, multi-turn chat, multimodal understanding, image generation, video generation, interactive world simulation (Genie 4), speech generation (TTS), voice design, voice replication, voice remixing, music generation, streaming responses, background research tasks, function calling, structured output, calibrated decisions (yes/no, choice, rubric scoring), or migrating from the old generateContent API. Covers SDK usage and best practices for Gemini models and agents in Python and TypeScript."
+            },
+            {
+              "name": "gemini-live-api-dev",
+              "description": "Use this skill when building real-time, bidirectional streaming applications with the Gemini Live API, or migrating legacy Live models (2.0/2.5/3.1) to Gemini 3.8 Live. Covers WebSocket-based audio/video/text streaming, voice activity detection (VAD), background reasoning (extended thinking), asynchronous function calling, session management, ephemeral tokens, live transcription, and live translation. SDKs covered - google-genai (Python), @google/genai (JavaScript/TypeScript)."
+            },
+            {
+              "name": "gemini-omni-flash-api",
+              "description": "Use this skill for generative video editing, text-to-video, image- and video-referenced video generation, first-frame-to-video, first-and-last-frame transitions, and video extensions using Gemini Omni 1.2 Flash (gemini-omni-1.2-flash) via the official google-genai SDK. Includes workflows for pre-processing/optimizing high-resolution or long source videos with ffmpeg, stripping audio for full sound regeneration, and handling turn-by-turn video editing and parallel execution."
+            },
+            {
+              "name": "genie-4-live-world",
+              "description": "Use this skill when building real-time interactive world generation and simulation apps with Genie 4 (models/genie-4) over the Live Interactions API (interactions.connect via WebRTC or WebSocket), or migrating early-access raw WebRTC/WebSocket world-model prototypes to the google-genai and @google/genai SDKs. Covers ephemeral auth tokens (interactions.auth_tokens / interactions.authTokens), world_setup initialization from text and/or reference images, keyboard and action controls (user_action), mid-session prompt steering, continuous 16:9 24 fps video + 48 kHz stereo audio streaming, and session lifecycle (complete vs detach). Don't use for clip-based video generation (use gemini-omni-flash-api) or conversational voice Live API (use gemini-live-api-dev)."
+            },
+            {
+              "name": "gmail",
+              "description": "Read, search, send, and manage Gmail messages, drafts, labels, and emoji reactions using a Go CLI. Use when reading emails, searching inbox, sending messages, reacting to messages with emoji, managing drafts, forwarding, checking vacation responder, managing labels, downloading attachments, or decoding `mail.google.com` Web UI URLs. Don't use for Google Chat messages or Calendar invites."
+            },
+            {
+              "name": "google-antigravity-sdk",
+              "description": "Design, implement, and debug autonomous AI agents and multi-agent systems using the Google Antigravity (AGY) SDK. ACTIVATE this skill when the user wants to create, configure, or orchestrate Google Antigravity agents."
+            },
+            {
+              "name": "i-have-adhd",
+              "description": "Shape output for a reader with ADHD: lead with the next action, number multi-step work, restate state across turns, suppress tangents, give specific time estimates, make wins visible. Invoke with /i-have-adhd; stays on until \"stop adhd mode\"."
+            },
+            {
+              "name": "ios-code-review",
+              "description": "Statically review iOS code and project files from architecture and software principles through detailed Swift, UIKit, and SwiftUI implementation. Evaluate concurrency, lifecycle, tests, coverage evidence, tooling, diagnostics, security, performance risks, and accessibility without running code."
+            },
+            {
+              "name": "pdf",
+              "description": "Read, create, inspect, render, and verify PDF files where visual layout matters, including fillable AcroForms. Use Poppler rendering plus Python tools such as reportlab, pdfplumber, and pypdf for generation and extraction."
+            },
+            {
+              "name": "ponytail",
+              "description": "Lazy senior dev mode: the smallest change that fully solves the task, and a reply a busy human understands in one read. Use on any coding task (writing, fixing, refactoring, reviewing, choosing dependencies) and when the user says \"ponytail\", \"be lazy\", \"simplest solution\", \"yagni\", or complains about over-engineering or bloat. Levels: lite, full (default), ultra.\n"
+            },
+            {
+              "name": "ponytail-audit",
+              "description": "Quality audit of a whole repo: bugs, security holes, what breaks under real load, risky code without tests, slow paths, and what to delete, merge or split. Ranked, each finding explained in plain English. One-shot report, changes nothing. Use for \"audit this codebase\", \"review the whole repo\", \"find bloat\", \"what can I delete\", /ponytail-audit."
+            },
+            {
+              "name": "ponytail-debt",
+              "description": "List every `shortcut:` comment (and older `ponytail:` ones) as a debt ledger. One-shot report, changes nothing. Use for \"ponytail debt\", \"what did ponytail defer\", \"list the shortcuts\", /ponytail-debt."
+            },
+            {
+              "name": "ponytail-gain",
+              "description": "Show ponytail's measured savings (code, cost, speed) from the benchmark. One-shot display. Use for /ponytail-gain, \"what does ponytail save\", \"ponytail impact\"."
+            },
+            {
+              "name": "ponytail-help",
+              "description": "Quick reference for ponytail levels, skills and commands. One-shot display. Use for /ponytail-help, \"ponytail help\", \"how do I use ponytail\"."
+            },
+            {
+              "name": "ponytail-review",
+              "description": "Quality review of a change: is the logic right, is it safe, does it hold under real load, is risky code tested, is it fast enough, and is every line needed. Reads the connected code, not only the diff. Each finding is explained in plain English. Use for \"review this\", \"code review\", \"review the last commit\", \"review my PR\", \"is this over-engineered\", /ponytail-review."
+            },
+            {
+              "name": "product-content",
+              "description": "Write and review natural, useful user-facing copy when designing, building, or editing websites and apps, including interface text, onboarding, errors, empty states, notifications, accessibility labels, and product landing pages. Apply even when copy is incidental to a UI implementation request. Excludes ordinary assistant replies, internal documentation, logs, and backend-only work."
+            },
+            {
+              "name": "product-design",
+              "description": "Define a product design framework for web or native apps through requirements, reference research, editable Figma mockups, critique, and human iteration. Build a library of approved complete product templates and references for reuse. Use for new interface design or substantial redesigns; skip implementation-only tasks, isolated copy edits, and reviews that do not request design changes."
+            },
+            {
+              "name": "review",
+              "description": "Review existing work in generic, coding, or design mode with configurable effort. Report evidence-backed issues and improvements, save review history, and inspect later feedback or review effectiveness. Use when a review or review-history analysis is requested; ordinary creation or implementation alone does not trigger this skill."
+            },
+            {
+              "name": "run-workflow",
+              "description": "How to write and run a dynamic workflow script with the `run_workflow` tool: a Python script that orchestrates many agents with `agent`, `parallel`, `pipeline`, and `phase`. Use when a task splits into many independent or staged pieces of agent work (fan out over files, modules, bugs, or review angles, then aggregate), or when the user asks for a workflow. Don't use for a single delegated task (use a subagent) or for legacy workflow files (see migrate-workflows)."
+            },
+            {
+              "name": "script-writer",
+              "description": "Write and revise spoken video scripts for UGC, explainers, talking-head videos, and picture stories. Use for audience-focused hooks, clear narrative development, evidence-based claims, and useful endings before video or narration production."
+            },
+            {
+              "name": "summarize-and-read",
+              "description": "Read supplied text aloud, summarize and read a specified output, or improve an existing spoken version on desktop or mobile. Use for requests such as read this, summarize and read it, spoken recap, or make the reading more natural. Ordinary requests for a written summary alone do not trigger speech."
+            },
+            {
+              "name": "swarm",
+              "description": "(Preview & Quota Heavy) Run a swarm: several agents working in parallel on one task, each in its own conversation, collaborating through a shared message board. Use when the work splits into pieces that can be done at the same time, or when a second pair of eyes should check the first pair's work."
+            },
+            {
+              "name": "technical-interviewer",
+              "description": "Conduct interactive technical mock interviews or coached interview practice in DS and algorithms, mobile architecture, backend system design, and Swift/iOS implementation or debugging. Use when the user wants to be interviewed or resume an interview; ordinary explanations, study plans, and code reviews alone do not activate this skill."
+            },
+            {
+              "name": "writing",
+              "description": "Write and tighten humanized, concise general communication including status updates, stakeholder reports, decision memos, emails, messages, summaries, and investigation notes. Use when drafting or editing prose meant for human readers. Excludes app and website user-facing copy (interface text, onboarding, notifications, and product landing pages), which belongs to product-content."
+            }
+          ]
+        }
+      }
+    },
+    "usage_update": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 0,
+          "size": 1048576
+        }
+      }
+    },
+    "session_info_update": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+        "update": {
+          "sessionUpdate": "session_info_update",
+          "title": "Read Sample Text Token"
+        }
+      }
+    },
+    "agent_thought_chunk": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+        "update": {
+          "sessionUpdate": "agent_thought_chunk",
+          "content": {
+            "type": "text",
+            "text": "Target file located within the workspace attachments directory. Retrieving contents to extract the precise token value requested.\n\n"
+          }
+        }
+      }
+    },
+    "tool_call": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_16710801079752827944",
+          "name": "read_file",
+          "args": {
+            "Path": "/private/var/folders/jr/vgsvz_tx0s775x108snc0lt80000gn/T/agy_acp_probe_2ons4k49/workspace/.attachments/sample.txt"
+          },
+          "status": "in_progress",
+          "kind": "read",
+          "title": "File .attachments/sample.txt",
+          "locations": [
+            {
+              "path": "/private/var/folders/jr/vgsvz_tx0s775x108snc0lt80000gn/T/agy_acp_probe_2ons4k49/workspace/.attachments/sample.txt"
+            }
+          ],
+          "rawInput": {
+            "Path": "/private/var/folders/jr/vgsvz_tx0s775x108snc0lt80000gn/T/agy_acp_probe_2ons4k49/workspace/.attachments/sample.txt"
+          }
+        }
+      }
+    },
+    "tool_call_update": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_16710801079752827944",
+          "name": "read_file",
+          "args": {
+            "Path": "/private/var/folders/jr/vgsvz_tx0s775x108snc0lt80000gn/T/agy_acp_probe_2ons4k49/workspace/.attachments/sample.txt"
+          },
+          "status": "completed",
+          "kind": "read",
+          "title": "File .attachments/sample.txt",
+          "locations": [
+            {
+              "path": "/private/var/folders/jr/vgsvz_tx0s775x108snc0lt80000gn/T/agy_acp_probe_2ons4k49/workspace/.attachments/sample.txt"
+            }
+          ],
+          "rawInput": {
+            "Path": "/private/var/folders/jr/vgsvz_tx0s775x108snc0lt80000gn/T/agy_acp_probe_2ons4k49/workspace/.attachments/sample.txt"
+          },
+          "rawOutput": "Showing lines 1-1 of 1\n1: ATTACHMENT_OK_TOKEN_42",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "Showing lines 1-1 of 1\n1: ATTACHMENT_OK_TOKEN_42"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "agent_message_chunk": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "text",
+            "text": "ATTACHMENT_OK_TOKEN_42"
+          }
+        }
+      }
+    }
+  },
+  "prompt_shell_permission": {
+    "jsonrpc": "2.0",
+    "result": {
+      "stopReason": "end_turn",
+      "usage": {
+        "inputTokens": 15833,
+        "outputTokens": 95,
+        "cachedReadTokens": 0,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 51,
+        "totalTokens": 15928
+      }
+    },
+    "id": 4
+  },
+  "permission_requests": [
+    {
+      "jsonrpc": "2.0",
+      "method": "session/request_permission",
+      "params": {
+        "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+        "toolCall": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call_15137692219609268549",
+          "name": "run_command",
+          "args": {
+            "CommandLine": "echo ACP_PROBE_SHELL",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Echo probe token"
+          },
+          "status": "pending",
+          "kind": "execute",
+          "title": "echo ACP_PROBE_SHELL",
+          "rawInput": {
+            "CommandLine": "echo ACP_PROBE_SHELL",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Echo probe token"
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow",
+            "name": "Allow",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "deny",
+            "name": "Deny",
+            "kind": "reject_once"
+          }
+        ]
+      },
+      "id": "1"
+    }
+  ],
+  "concurrent_sessions": {
+    "elapsed_sec": 3.17,
+    "session_1_stop": "end_turn",
+    "session_2_stop": "end_turn",
+    "both_succeeded": true
+  },
+  "session_cancel": {
+    "jsonrpc": "2.0",
+    "result": {
+      "stopReason": "cancelled"
+    },
+    "id": 8
+  },
+  "session_load": {
+    "jsonrpc": "2.0",
+    "result": {
+      "sessionId": "465fd3ae-be73-427b-9376-f5b0f6a6ac7b",
+      "models": {
+        "availableModels": [
+          {
+            "modelId": "gemini-4-neon-high",
+            "name": "Gemini 4 Neon (High)"
+          },
+          {
+            "modelId": "gemini-4-neon-xhigh",
+            "name": "Gemini 4 Neon (XHigh)"
+          },
+          {
+            "modelId": "gemini-4-neon-medium",
+            "name": "Gemini 4 Neon (Medium)"
+          },
+          {
+            "modelId": "gemini-4-neon-low",
+            "name": "Gemini 4 Neon (Low)"
+          },
+          {
+            "modelId": "gemini-4-carbon-medium",
+            "name": "Gemini 4 Carbon (Medium)"
+          },
+          {
+            "modelId": "gemini-4-carbon-high",
+            "name": "Gemini 4 Carbon (High)"
+          },
+          {
+            "modelId": "gemini-4-carbon-low",
+            "name": "Gemini 4 Carbon (Low)"
+          },
+          {
+            "modelId": "gemini-4-hydrogen-high",
+            "name": "Gemini 4 Hydrogen (High)"
+          },
+          {
+            "modelId": "gemini-4-hydrogen-xhigh",
+            "name": "Gemini 4 Hydrogen (XHigh)"
+          },
+          {
+            "modelId": "gemini-4-hydrogen-medium",
+            "name": "Gemini 4 Hydrogen (Medium)"
+          },
+          {
+            "modelId": "gemini-4-hydrogen-low",
+            "name": "Gemini 4 Hydrogen (Low)"
+          },
+          {
+            "modelId": "gemini-pro-orchestrator-neon",
+            "name": "Orchestrator (Neon)"
+          },
+          {
+            "modelId": "gemini-pro-orchestrator",
+            "name": "Orchestrator (Carbon)"
+          },
+          {
+            "modelId": "gemini-pro-orchestrator-argon",
+            "name": "Orchestrator (Argon)"
+          },
+          {
+            "modelId": "claude-opus-5-5-low",
+            "name": "Claude Opus 5.5 (Low)"
+          },
+          {
+            "modelId": "claude-opus-5-5-medium",
+            "name": "Claude Opus 5.5 (Medium)"
+          },
+          {
+            "modelId": "claude-opus-5-5-high",
+            "name": "Claude Opus 5.5 (High)"
+          },
+          {
+            "modelId": "claude-sonnet-5-5-low",
+            "name": "Claude Sonnet 5.5 (Low)"
+          },
+          {
+            "modelId": "claude-sonnet-5-5-medium",
+            "name": "Claude Sonnet 5.5 (Medium)"
+          },
+          {
+            "modelId": "claude-sonnet-5-5-high",
+            "name": "Claude Sonnet 5.5 (High)"
+          }
+        ],
+        "currentModelId": "gemini-4-neon-high"
+      },
+      "modes": {
+        "currentModeId": "default",
+        "availableModes": [
+          {
+            "id": "default",
+            "name": "Default",
+            "description": "Ask before edits and commands, per your permission settings."
+          },
+          {
+            "id": "accept-edits",
+            "name": "Accept edits",
+            "description": "Approve file edits in the workspace without asking."
+          },
+          {
+            "id": "auto",
+            "name": "Auto",
+            "description": "Approve edits and safe commands; ask before irreversible actions."
+          },
+          {
+            "id": "plan",
+            "name": "Plan",
+            "description": "Plan carefully before executing a task."
+          }
+        ]
+      },
+      "configOptions": [
+        {
+          "id": "model",
+          "name": "Model",
+          "category": "model",
+          "type": "select",
+          "currentValue": "gemini-4-neon",
+          "options": [
+            {
+              "value": "gemini-4-neon",
+              "name": "Gemini 4 Neon"
+            },
+            {
+              "value": "gemini-4-carbon",
+              "name": "Gemini 4 Carbon"
+            },
+            {
+              "value": "gemini-4-hydrogen",
+              "name": "Gemini 4 Hydrogen"
+            },
+            {
+              "value": "gemini-pro-orchestrator-neon",
+              "name": "Orchestrator (Neon)"
+            },
+            {
+              "value": "gemini-pro-orchestrator",
+              "name": "Orchestrator (Carbon)"
+            },
+            {
+              "value": "gemini-pro-orchestrator-argon",
+              "name": "Orchestrator (Argon)"
+            },
+            {
+              "value": "claude-opus-5-5",
+              "name": "Claude Opus 5.5"
+            },
+            {
+              "value": "claude-sonnet-5-5",
+              "name": "Claude Sonnet 5.5"
+            }
+          ]
+        },
+        {
+          "id": "thought_level",
+          "name": "Thinking Level",
+          "category": "thought_level",
+          "type": "select",
+          "currentValue": "high",
+          "options": [
+            {
+              "value": "low",
+              "name": "Low"
+            },
+            {
+              "value": "medium",
+              "name": "Medium"
+            },
+            {
+              "value": "high",
+              "name": "High"
+            },
+            {
+              "value": "xhigh",
+              "name": "Extra"
+            }
+          ]
+        },
+        {
+          "id": "mode",
+          "name": "Mode",
+          "category": "mode",
+          "type": "select",
+          "currentValue": "default",
+          "options": [
+            {
+              "value": "default",
+              "name": "Default",
+              "description": "Ask before edits and commands, per your permission settings."
+            },
+            {
+              "value": "accept-edits",
+              "name": "Accept edits",
+              "description": "Approve file edits in the workspace without asking."
+            },
+            {
+              "value": "auto",
+              "name": "Auto",
+              "description": "Approve edits and safe commands; ask before irreversible actions."
+            },
+            {
+              "value": "plan",
+              "name": "Plan",
+              "description": "Plan carefully before executing a task."
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "antigravity": {
+          "tier": {
+            "name": "Google AI Pro",
+            "id": "g1-pro-tier",
+            "upgradeUri": "https://antigravity.google/g1-upgrade"
+          }
+        }
+      }
+    },
+    "id": 9
+  },
+  "other_messages": [],
+  "stderr_tail": []
+}

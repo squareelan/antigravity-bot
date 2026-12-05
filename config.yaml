@@ -1,0 +1,55 @@
+agy:
+  binary: ~/.local/bin/agy
+  sandbox: true
+  extra_dirs: []
+  turn_timeout_seconds: 600
+  stream_limit_bytes: 16777216
+
+workspace_dir: ./workspace
+data_dir: ./data
+
+permissions:
+  mode: sandboxed_confirm
+  approval_timeout_seconds: 300
+  auto_approve_read_tools:
+    - read_file
+    - view_file
+    - list_directory
+    - search_directory
+    - find_file
+    - search_web
+    - read_url_content
+  denied_path_patterns:
+    - ".env"
+    - ".env.*"
+    - "data/bot.db"
+    - "data/bot.db-*"
+    - "data/bot.lock"
+    - ".ssh"
+    - "Library/Keychains"
+  unattended_allow_drafts: true
+
+slack:
+  enabled: true
+  # Set your Slack member ID (e.g. U0123456789) before running Slack mode.
+  allowed_user_ids: []
+  # Optional DM or channel ID for proactive alerts; if empty, resolved via conversations.open.
+  proactive_channel_id: ""
+  stream_update_interval_sec: 1.2
+  max_chunk_chars: 3500
+  watchdog_interval_sec: 30.0
+
+email:
+  enabled: false
+  imap_host: imap.gmail.com
+  imap_port: 993
+  imap_user: ""
+  mailbox: INBOX
+  idle_renew_minutes: 15
+  max_preview_chars: 2000
+
+memory:
+  max_chars_per_file: 4000
+  max_total_bootstrap_chars: 12000
+  attachment_ttl_days: 7
+  max_attachment_bytes: 26214400

@@ -1,0 +1,24 @@
+quiet_hours:
+  start: "22:00"
+  end: "08:00"
+
+heartbeat:
+  enabled: true
+  interval_minutes: 30
+  misfire_grace_minutes: 10
+
+maintenance:
+  enabled: true
+  interval_minutes: 360
+
+jobs:
+  - id: morning_briefing
+    enabled: true
+    cron: "30 8 * * 1-5"
+    misfire_grace_minutes: 120
+    prompt: |
+      Prepare my concise morning briefing:
+      1. Check Google Calendar for today's meetings and flag conflicts or prep needed.
+      2. Check Gmail for urgent or action-required unread emails from the last 18 hours.
+      3. Review MEMORY.md and recent daily notes for open commitments due today.
+      Keep it scannable and brief.
