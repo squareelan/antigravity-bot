@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -109,6 +112,32 @@ def url_origin(url: str) -> str:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Expected http(s) URL with host, got {url!r}")
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def normalize_site_url(raw: str) -> str:
+    """Normalize user-entered URL, defaulting bare hostnames to https://."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("URL cannot be empty")
+    if "://" not in cleaned:
+        cleaned = f"https://{cleaned}"
+    url_origin(cleaned)
+    return cleaned
+
+
+def suggest_site_id(url: str) -> str:
+    """Derive a clean site_id slug from a URL hostname (e.g. billing.acme.com -> billing-acme)."""
+    parsed = urlparse(normalize_site_url(url))
+    host = (parsed.hostname or "site").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    parts = [p for p in host.split(".") if p]
+    if len(parts) >= 2 and not all(p.isdigit() for p in parts):
+        parts = parts[:-1]
+    slug = re.sub(r"[^a-z0-9_-]+", "-", "-".join(parts)).strip("-_")
+    if not slug or not slug[0].isalnum():
+        slug = "site"
+    return slug[:48]
 
 
 class BrowserSiteConfig(BaseModel):
@@ -348,3 +377,73 @@ def load_app_config(
         schedules=schedules,
         events=events,
     )
+
+
+def _atomic_write_yaml(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def upsert_browser_site(
+    base_dir: Path,
+    site_id: str,
+    site: BrowserSiteConfig,
+) -> tuple[str, BrowserSiteConfig]:
+    """Validate and atomically save a browser site entry into config.yaml."""
+    clean_id = site_id.strip().lower()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,47}$", clean_id):
+        raise ValueError(
+            f"Invalid site_id {site_id!r}: use lowercase letters, digits, '-' or '_'"
+        )
+
+    config_path = base_dir.resolve() / "config.yaml"
+    raw = _load_yaml_dict(config_path)
+    browser_raw = dict(raw.get("browser") or {})
+    sites_raw = dict(browser_raw.get("sites") or {})
+
+    entry: dict[str, object] = {
+        "base_url": site.base_url,
+        "login_url": site.login_url,
+        "auth_mode": site.auth_mode,
+    }
+    if site.logged_in_url_prefix:
+        entry["logged_in_url_prefix"] = site.logged_in_url_prefix
+    if site.logged_in_selector:
+        entry["logged_in_selector"] = site.logged_in_selector
+
+    sites_raw[clean_id] = entry
+    browser_raw["enabled"] = True
+    browser_raw["sites"] = sites_raw
+    raw["browser"] = browser_raw
+
+    validated = BotConfig.model_validate(raw)
+    _atomic_write_yaml(config_path, raw)
+    return clean_id, validated.browser.sites[clean_id]
+
+
+def remove_browser_site(base_dir: Path, site_id: str) -> bool:
+    """Atomically remove a browser site entry from config.yaml."""
+    clean_id = site_id.strip().lower()
+    config_path = base_dir.resolve() / "config.yaml"
+    raw = _load_yaml_dict(config_path)
+    browser_raw = dict(raw.get("browser") or {})
+    sites_raw = dict(browser_raw.get("sites") or {})
+    if clean_id not in sites_raw:
+        return False
+    sites_raw.pop(clean_id)
+    browser_raw["sites"] = sites_raw
+    raw["browser"] = browser_raw
+    BotConfig.model_validate(raw)
+    _atomic_write_yaml(config_path, raw)
+    return True

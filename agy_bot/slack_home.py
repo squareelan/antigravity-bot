@@ -7,6 +7,12 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from agy_bot.config import (
+    BrowserSiteConfig,
+    normalize_site_url,
+    suggest_site_id,
+    upsert_browser_site,
+)
 from agy_bot.core import BotCore
 from agy_bot.db import Database
 from agy_bot.events import GatewayHealth
@@ -23,7 +29,9 @@ ACTION_NEW_DM_SESSION = "agy_home_new_dm"
 ACTION_EDIT_USER = "agy_home_edit_user"
 ACTION_EDIT_MEMORY = "agy_home_edit_memory"
 ACTION_EDIT_HEARTBEAT = "agy_home_edit_heartbeat"
+ACTION_ADD_SITE = "agy_home_add_site"
 VIEW_EDIT_FILE = "agy_modal_edit_file"
+VIEW_ADD_SITE = "agy_modal_add_site"
 
 _ACTION_TO_FILENAME = {
     ACTION_EDIT_USER: "USER.md",
@@ -65,6 +73,8 @@ def build_owner_home_view(
     recent_runs: list[Any],
     recent_approvals: list[Any],
     has_heartbeat_trigger: bool,
+    sites: list[dict[str, Any]] | None = None,
+    can_add_site: bool = False,
 ) -> dict[str, Any]:
     """Render the owner's visual Slack App Home control panel."""
     state_label = "Paused" if paused else "Active"
@@ -121,49 +131,88 @@ def build_owner_home_view(
         else ["_No tool approvals recorded yet._"]
     )
 
-    return {
-        "type": "home",
-        "blocks": [
-            {"type": "header", "text": {"type": "plain_text", "text": "Antigravity Bot"}},
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": f"*Proactive checks:* {state_label}\n" + "\n".join(gw_lines),
+    blocks: list[dict[str, Any]] = [
+        {"type": "header", "text": {"type": "plain_text", "text": "Antigravity Bot"}},
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": f"*Proactive checks:* {state_label}\n" + "\n".join(gw_lines),
+            },
+        },
+        {"type": "actions", "elements": control_buttons},
+        {"type": "divider"},
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": "*Memory and checklist*\nEdit what the bot remembers and monitors.",
+            },
+        },
+        {
+            "type": "actions",
+            "elements": [
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Edit USER.md"},
+                    "action_id": ACTION_EDIT_USER,
+                    "value": "USER.md",
                 },
-            },
-            {"type": "actions", "elements": control_buttons},
-            {"type": "divider"},
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": "*Memory and checklist*\nEdit what the bot remembers and monitors.",
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Edit MEMORY.md"},
+                    "action_id": ACTION_EDIT_MEMORY,
+                    "value": "MEMORY.md",
                 },
-            },
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Edit USER.md"},
-                        "action_id": ACTION_EDIT_USER,
-                        "value": "USER.md",
+                {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": "Edit HEARTBEAT.md"},
+                    "action_id": ACTION_EDIT_HEARTBEAT,
+                    "value": "HEARTBEAT.md",
+                },
+            ],
+        },
+    ]
+
+    if can_add_site or sites:
+        site_lines = (
+            [
+                f"• `{s['site_id']}` ({s['auth_mode']}) — creds: "
+                f"{'Set' if s['credentials_set'] else 'Missing'} ({s['base_url']})"
+                for s in (sites or [])[:8]
+            ]
+            if sites
+            else ["_No browser sites configured yet._"]
+        )
+        blocks.extend(
+            [
+                {"type": "divider"},
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": "*Browser sites*\n" + "\n".join(site_lines),
                     },
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Edit MEMORY.md"},
-                        "action_id": ACTION_EDIT_MEMORY,
-                        "value": "MEMORY.md",
-                    },
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Edit HEARTBEAT.md"},
-                        "action_id": ACTION_EDIT_HEARTBEAT,
-                        "value": "HEARTBEAT.md",
-                    },
-                ],
-            },
+                },
+            ]
+        )
+        if can_add_site:
+            blocks.append(
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "Add browser site"},
+                            "action_id": ACTION_ADD_SITE,
+                            "value": "add_site",
+                        }
+                    ],
+                }
+            )
+
+    blocks.extend(
+        [
             {"type": "divider"},
             {
                 "type": "section",
@@ -178,6 +227,88 @@ def build_owner_home_view(
                     "type": "mrkdwn",
                     "text": "*Recent tool approvals*\n" + "\n".join(approval_lines),
                 },
+            },
+        ]
+    )
+
+    return {"type": "home", "blocks": blocks}
+
+
+def build_add_site_modal() -> dict[str, Any]:
+    """Modal to register a browser site (passwords are never collected through Slack)."""
+    return {
+        "type": "modal",
+        "callback_id": VIEW_ADD_SITE,
+        "title": {"type": "plain_text", "text": "Add browser site"},
+        "submit": {"type": "plain_text", "text": "Save site"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": "url_block",
+                "label": {"type": "plain_text", "text": "Site URL"},
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": "url_input",
+                    "placeholder": {"type": "plain_text", "text": "https://app.example.com"},
+                },
+            },
+            {
+                "type": "input",
+                "block_id": "id_block",
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Short name (optional)"},
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": "id_input",
+                    "placeholder": {"type": "plain_text", "text": "Auto-generated from URL"},
+                },
+            },
+            {
+                "type": "input",
+                "block_id": "login_url_block",
+                "optional": True,
+                "label": {"type": "plain_text", "text": "Login URL (optional)"},
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": "login_url_input",
+                    "placeholder": {"type": "plain_text", "text": "Defaults to Site URL"},
+                },
+            },
+            {
+                "type": "input",
+                "block_id": "mode_block",
+                "label": {"type": "plain_text", "text": "Sign-in method"},
+                "element": {
+                    "type": "static_select",
+                    "action_id": "mode_input",
+                    "initial_option": {
+                        "text": {"type": "plain_text", "text": "Password (macOS Keychain)"},
+                        "value": "password",
+                    },
+                    "options": [
+                        {
+                            "text": {"type": "plain_text", "text": "Password (macOS Keychain)"},
+                            "value": "password",
+                        },
+                        {
+                            "text": {"type": "plain_text", "text": "Google or SSO (manual once)"},
+                            "value": "manual_sso",
+                        },
+                    ],
+                },
+            },
+            {
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": (
+                            "For security, passwords are never entered in Slack. "
+                            "For password sites, run `agy-bot sites set-creds <name>` in Terminal."
+                        ),
+                    }
+                ],
             },
         ],
     }
@@ -272,6 +403,7 @@ class SlackAppHomeController:
         trigger_heartbeat: HeartbeatTrigger | None = None,
         notify_user: NotifyUserCallback | None = None,
         resolve_dm_channel: Callable[[], Awaitable[str]] | None = None,
+        browser: Any | None = None,
     ) -> None:
         self.allowed_user_ids = allowed_user_ids
         self.core = core
@@ -281,6 +413,10 @@ class SlackAppHomeController:
         self._trigger_heartbeat = trigger_heartbeat
         self._notify_user = notify_user
         self._resolve_dm_channel = resolve_dm_channel
+        self._browser = browser
+
+    def set_browser_broker(self, browser: Any) -> None:
+        self._browser = browser
 
     def set_heartbeat_trigger(self, trigger: HeartbeatTrigger) -> None:
         self._trigger_heartbeat = trigger
@@ -297,12 +433,15 @@ class SlackAppHomeController:
         gateways = await self._get_gateway_health()
         recent_runs = await self.db.list_recent_job_runs(limit=5)
         recent_approvals = await self.db.list_recent_approvals(limit=5)
+        sites = self._browser.list_sites_status() if self._browser is not None else None
         view = build_owner_home_view(
             paused=self.core.paused,
             gateways=gateways,
             recent_runs=recent_runs,
             recent_approvals=recent_approvals,
             has_heartbeat_trigger=self._trigger_heartbeat is not None,
+            sites=sites,
+            can_add_site=self._browser is not None,
         )
         await slack_call_with_retry(client.views_publish, user_id=user_id, view=view)
 
@@ -395,6 +534,70 @@ class SlackAppHomeController:
         await self.publish_home(user_id, client)
         return True
 
+    async def handle_open_add_site_modal(self, body: dict[str, Any], client: Any) -> None:
+        user_id = str((body.get("user") or {}).get("id", ""))
+        trigger_id = str(body.get("trigger_id", ""))
+        if user_id not in self.allowed_user_ids or not trigger_id:
+            return
+        await slack_call_with_retry(
+            client.views_open, trigger_id=trigger_id, view=build_add_site_modal()
+        )
+
+    async def handle_add_site_submission(self, body: dict[str, Any], client: Any) -> bool:
+        user_id = str((body.get("user") or {}).get("id", ""))
+        if user_id not in self.allowed_user_ids:
+            return False
+
+        values = ((body.get("view") or {}).get("state") or {}).get("values") or {}
+        raw_url = str(((values.get("url_block") or {}).get("url_input") or {}).get("value") or "")
+        raw_id = str(((values.get("id_block") or {}).get("id_input") or {}).get("value") or "")
+        raw_login = str(
+            ((values.get("login_url_block") or {}).get("login_url_input") or {}).get("value") or ""
+        )
+        mode = str(
+            (
+                ((values.get("mode_block") or {}).get("mode_input") or {}).get("selected_option")
+                or {}
+            ).get("value")
+            or "password"
+        )
+
+        try:
+            base_url = normalize_site_url(raw_url)
+            login_url = normalize_site_url(raw_login) if raw_login.strip() else base_url
+            site_id = raw_id.strip() or suggest_site_id(base_url)
+            site_cfg = BrowserSiteConfig(
+                base_url=base_url,
+                login_url=login_url,
+                auth_mode=mode,  # type: ignore[arg-type]
+            )
+            saved_id, validated_site = upsert_browser_site(
+                self.core.config.base_dir, site_id, site_cfg
+            )
+            if self._browser is not None:
+                self._browser.config.sites[saved_id] = validated_site
+        except ValueError as exc:
+            if self._notify_user is not None:
+                await self._notify_user(f"Could not add browser site: {exc}")
+            return False
+
+        if self._notify_user is not None:
+            if mode == "password":
+                await self._notify_user(
+                    f"Added site `{saved_id}` ({base_url}). "
+                    f"Store its password in Keychain from Terminal:\n"
+                    f"`cd {self.core.config.base_dir} && "
+                    f".venv/bin/agy-bot sites set-creds {saved_id}`"
+                )
+            else:
+                await self._notify_user(
+                    f"Added SSO site `{saved_id}` ({base_url}). "
+                    f"Run `!browse {saved_id}` to sign in once and save your session."
+                )
+
+        await self.publish_home(user_id, client)
+        return True
+
     def register_on_gateway(self, gateway: Any) -> None:
         gateway.set_home_handler(self.publish_home)
         gateway.register_action_handler(ACTION_TOGGLE_PAUSE, self.handle_toggle_pause)
@@ -403,4 +606,6 @@ class SlackAppHomeController:
         gateway.register_action_handler(ACTION_EDIT_USER, self.handle_open_edit_modal)
         gateway.register_action_handler(ACTION_EDIT_MEMORY, self.handle_open_edit_modal)
         gateway.register_action_handler(ACTION_EDIT_HEARTBEAT, self.handle_open_edit_modal)
+        gateway.register_action_handler(ACTION_ADD_SITE, self.handle_open_add_site_modal)
         gateway.register_view_handler(VIEW_EDIT_FILE, self.handle_modal_submission)
+        gateway.register_view_handler(VIEW_ADD_SITE, self.handle_add_site_submission)

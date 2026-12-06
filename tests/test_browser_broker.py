@@ -484,3 +484,117 @@ async def test_live_playwright_persistent_login_cookie_reuse_and_captcha_stop(
         assert "Cloudflare challenge" in r3.detail
     finally:
         await runner.cleanup()
+
+
+def test_cli_sites_add_and_remove_one_step_wizard(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        'slack:\n  enabled: true\n  allowed_user_ids: ["U_IAN"]\n',
+        encoding="utf-8",
+    )
+    store = InMemorySecretStore()
+    parser = build_parser()
+
+    # Interactive wizard: bare hostname -> auto-slug "billing-acme" -> password in Keychain!
+    answers = iter(
+        ["billing.acme.com/dashboard", "", "billing.acme.com/login", "1", "ian@acme.com"]
+    )
+    out: list[str] = []
+    args_add = parser.parse_args(["--dir", str(tmp_path), "sites", "add"])
+    rc = handle_sites_command(
+        args_add,
+        base_dir=tmp_path,
+        store=store,
+        prompt_input=lambda _: next(answers),
+        prompt_secret=lambda _: "super-secret-acme",
+        out=out.append,
+    )
+    assert rc == 0
+    assert "super-secret-acme" not in "\n".join(out)
+
+    # Reload config.yaml to verify site persisted cleanly AND existing slack allowlist preserved.
+    reloaded = load_app_config(tmp_path, require_slack_allowlist=True)
+    assert reloaded.bot.browser.enabled is True
+    assert "billing-acme" in reloaded.bot.browser.sites
+    site = reloaded.bot.browser.sites["billing-acme"]
+    assert site.base_url == "https://billing.acme.com/dashboard"
+    assert site.login_url == "https://billing.acme.com/login"
+    assert site.auth_mode == "password"
+    assert store.get_site_credentials("billing-acme") == SiteCredentials(
+        username="ian@acme.com", password="super-secret-acme"
+    )
+
+    # Create a dummy profile dir, then remove with --purge-profile.
+    prof_dir = reloaded.bot.browser.profiles_dir / "billing-acme"
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    (prof_dir / "Cookies").write_text("dummy", encoding="utf-8")
+
+    out_rm: list[str] = []
+    args_rm = parser.parse_args(
+        ["--dir", str(tmp_path), "sites", "remove", "billing-acme", "--purge-profile"]
+    )
+    assert handle_sites_command(args_rm, base_dir=tmp_path, store=store, out=out_rm.append) == 0
+    assert not prof_dir.exists()
+    assert store.has_site_credentials("billing-acme") is False
+    assert "billing-acme" not in load_app_config(tmp_path).bot.browser.sites
+
+
+async def test_slack_app_home_add_site_modal_persists_and_updates_live_broker(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "config.yaml").write_text(
+        'slack:\n  enabled: true\n  allowed_user_ids: ["U_IAN"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_app_config(tmp_path, require_slack_allowlist=True)
+    db = Database(cfg.bot.data_dir / "bot.db")
+    await db.initialize()
+
+    client = AsyncMock()
+    client.views_publish.return_value = {"ok": True}
+    client.chat_postMessage.return_value = {"ok": True, "ts": "1.1"}
+    client.conversations_open.return_value = {"ok": True, "channel": {"id": "D_OWNER"}}
+
+    store = InMemorySecretStore(
+        {
+            SecretKey.SLACK_BOT_TOKEN: "xoxb-fake",
+            SecretKey.SLACK_APP_TOKEN: "xapp-fake",
+        }
+    )
+    runtime = BotRuntime.build(
+        config=cfg,
+        secrets=store,
+        db=db,
+        command_override=[sys.executable, "-u", str(FAKE_ACP_SCRIPT)],
+        slack_app=SimpleNamespace(client=client),
+    )
+    assert runtime.home is not None
+    assert runtime.browser is not None
+
+    try:
+        ok = await runtime.home.handle_add_site_submission(
+            {
+                "user": {"id": "U_IAN"},
+                "view": {
+                    "state": {
+                        "values": {
+                            "url_block": {"url_input": {"value": "portal.example.org"}},
+                            "id_block": {"id_input": {"value": ""}},
+                            "login_url_block": {"login_url_input": {"value": ""}},
+                            "mode_block": {
+                                "mode_input": {"selected_option": {"value": "password"}}
+                            },
+                        }
+                    }
+                },
+            },
+            client,
+        )
+        assert ok is True
+        # Live broker updated immediately without restart + saved to config.yaml!
+        assert "portal-example" in runtime.browser.config.sites
+        assert "portal-example" in load_app_config(tmp_path).bot.browser.sites
+        # Owner notified with terminal set-creds command (never collecting password in Slack).
+        notified = client.chat_postMessage.call_args.kwargs["text"]
+        assert "sites set-creds portal-example" in notified
+    finally:
+        await runtime.stop()

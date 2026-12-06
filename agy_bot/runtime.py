@@ -175,6 +175,8 @@ class BotRuntime:
             secrets=secrets,
             driver=browser_driver,
         )
+        if home is not None:
+            home.set_browser_broker(browser)
         handoff: SlackHandoffBridge | None = None
         if slack is not None:
             handoff = SlackHandoffBridge(

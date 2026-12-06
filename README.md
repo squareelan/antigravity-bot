@@ -137,8 +137,10 @@ Quick `!` commands available in DM, threads, or local `chat`:
 .venv/bin/agy-bot service status                         # Check LaunchAgent install & PID
 .venv/bin/agy-bot service logs [-n 50] [-f] [--stderr]   # Inspect rotating bot.log or launchd stderr
 .venv/bin/agy-bot service uninstall                      # Boot out & remove LaunchAgent plist
+.venv/bin/agy-bot sites add [site_id]                    # Interactive wizard: add site + Keychain password in 1 step
 .venv/bin/agy-bot sites list                             # List configured browser sites & Keychain status
-.venv/bin/agy-bot sites set-creds <site_id>              # Store site username/password in macOS Keychain
+.venv/bin/agy-bot sites set-creds <site_id>              # Update site username/password in macOS Keychain
+.venv/bin/agy-bot sites remove <site_id> [--purge-profile] # Remove site from config.yaml + Keychain
 .venv/bin/agy-bot sites login <site_id> [--headed]       # Sign in (Keychain or visible Chromium for SSO)
 .venv/bin/agy-bot sites status <site_id>                 # Check whether persistent profile is signed in
 .venv/bin/agy-bot sites visit <site_id> [--path /...]    # Fetch readable text from a signed-in site
@@ -147,9 +149,15 @@ Quick `!` commands available in DM, threads, or local `chat`:
 
 ### Local Persistent Browser + Keychain Broker (`sites`)
 
-For websites without an API, configure sites under `browser.sites` in `config.yaml`:
+Run one command to add a site and save its password into macOS Keychain (no manual YAML editing):
 
-- **Plain password sites (`auth_mode: password`)**: Store credentials in macOS Keychain via `.venv/bin/agy-bot sites set-creds <site_id>`. The broker keeps a persistent Chromium profile under `data/browser-profiles/<site_id>`, reuses cookies across restarts, and performs origin-locked auto-login inside Python so passwords never enter `agy acp`, LLM prompts, or logs.
+```bash
+.venv/bin/agy-bot sites add
+```
+
+You can also click **Add browser site** in Slack App Home (passwords are never typed into Slack; for password sites it gives you the one-line `sites set-creds` command for Terminal).
+
+- **Plain password sites (`auth_mode: password`)**: The broker keeps a persistent Chromium profile under `data/browser-profiles/<site_id>`, reuses cookies across restarts, and performs origin-locked auto-login inside Python so passwords never enter `agy acp`, LLM prompts, or logs.
 - **Google SSO / CAPTCHA / MFA sites (`auth_mode: manual_sso` or runtime gate detection)**: The bot never attempts to bypass CAPTCHAs, Turnstile, MFA, or Google sign-in checks. Run `.venv/bin/agy-bot sites login <site_id> --headed` once (or click **Open browser to sign in** on the Slack handoff card when a session expires), finish signing in in the visible Chromium window, and click **I've signed in — continue** to resume with saved session cookies.
 
 Valid `<key>` names for `secrets`: `slack_bot_token`, `slack_app_token`, `gmail_imap_app_password`.

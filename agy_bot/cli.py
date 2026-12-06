@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import getpass
 import logging
+import shutil
 import signal
 import sys
 import uuid
@@ -21,7 +22,14 @@ from agy_bot.browser_broker import (
     VisitStatus,
 )
 from agy_bot.browser_mcp import run_browser_mcp_stdio
-from agy_bot.config import load_app_config
+from agy_bot.config import (
+    BrowserSiteConfig,
+    load_app_config,
+    normalize_site_url,
+    remove_browser_site,
+    suggest_site_id,
+    upsert_browser_site,
+)
 from agy_bot.core import BotCore
 from agy_bot.db import Database
 from agy_bot.engine import AcpUpdate, AgyAcpEngine
@@ -168,7 +176,7 @@ def handle_sites_command(
     if action == "list":
         rows = broker.list_sites_status()
         if not rows:
-            out("No browser sites configured under `browser.sites` in config.yaml.")
+            out("No browser sites configured yet. Run `agy-bot sites add` to add one.")
             return 0
         for r in rows:
             creds = "SET" if r["credentials_set"] else "MISSING"
@@ -179,7 +187,98 @@ def handle_sites_command(
             )
         return 0
 
+    if action == "add":
+        raw_url = (getattr(args, "url", "") or "").strip()
+        if not raw_url:
+            raw_url = prompt_input("Site URL (e.g. https://app.example.com): ").strip()
+        try:
+            base_url = normalize_site_url(raw_url)
+        except ValueError as exc:
+            out(f"Aborted: {exc}")
+            return 1
+
+        suggested = suggest_site_id(base_url)
+        raw_id = (getattr(args, "site_id", "") or "").strip()
+        if not raw_id:
+            entered = prompt_input(f"Short site name [{suggested}]: ").strip()
+            raw_id = entered or suggested
+
+        raw_login = (getattr(args, "login_url", "") or "").strip()
+        if not raw_login and not getattr(args, "url", ""):
+            raw_login = prompt_input(f"Login URL [{base_url}]: ").strip()
+        try:
+            login_url = normalize_site_url(raw_login) if raw_login else base_url
+        except ValueError as exc:
+            out(f"Aborted: {exc}")
+            return 1
+
+        mode = (getattr(args, "mode", "") or "").strip()
+        if not mode:
+            choice = prompt_input(
+                "Sign-in method — [1] Password (Keychain auto-login) / "
+                "[2] Google or SSO (manual once) [1]: "
+            ).strip()
+            mode = "manual_sso" if choice in ("2", "sso", "manual_sso", "google") else "password"
+
+        logged_in_prefix = (getattr(args, "logged_in_url", "") or "").strip()
+        try:
+            site_cfg = BrowserSiteConfig(
+                base_url=base_url,
+                login_url=login_url,
+                auth_mode=mode,  # type: ignore[arg-type]
+                logged_in_url_prefix=logged_in_prefix,
+            )
+            saved_id, _ = upsert_browser_site(base_dir, raw_id, site_cfg)
+        except ValueError as exc:
+            out(f"Aborted: {exc}")
+            return 1
+
+        out(f"Saved site `{saved_id}` ({mode}) to config.yaml.")
+
+        if mode == "password" and not getattr(args, "no_creds", False):
+            username = prompt_input(f"Username / email for {saved_id}: ").strip()
+            password = prompt_secret(f"Password for {saved_id} (input hidden): ").strip()
+            if username and password:
+                secret_store.set_site_credentials(saved_id, username, password)
+                out(f"Stored credentials for `{saved_id}` securely in macOS Keychain.")
+            else:
+                out(
+                    "Skipped credentials (empty input). "
+                    f"Store them later with `agy-bot sites set-creds {saved_id}`."
+                )
+
+        if mode == "manual_sso":
+            out(
+                f"Next: run `agy-bot sites login {saved_id} --headed` once (or use "
+                f"`!browse {saved_id}` in Slack to sign in via handoff)."
+            )
+        else:
+            out(f"Ready! Test with `agy-bot sites login {saved_id}` or `!browse {saved_id}`.")
+        return 0
+
     site_id = str(args.site_id)
+
+    if action == "remove":
+        removed_cfg = remove_browser_site(base_dir, site_id)
+        removed_creds = secret_store.delete_site_credentials(site_id)
+        purged = False
+        if getattr(args, "purge_profile", False):
+            prof = broker.profile_dir_for(site_id)
+            if prof.exists():
+                shutil.rmtree(prof)
+                purged = True
+        if not removed_cfg and not removed_creds and not purged:
+            out(f"Site `{site_id}` was not configured.")
+            return 1
+        parts = []
+        if removed_cfg:
+            parts.append("config.yaml")
+        if removed_creds:
+            parts.append("macOS Keychain credentials")
+        if purged:
+            parts.append("local browser profile")
+        out(f"Removed `{site_id}` ({', '.join(parts)}).")
+        return 0
 
     if action == "set-creds":
         username = prompt_input(f"Username / email for {site_id}: ").strip()
@@ -547,6 +646,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sites_sub = sites.add_subparsers(dest="sites_action", required=True)
     sites_sub.add_parser("list", help="List configured sites and Keychain credential status")
+    sites_add = sites_sub.add_parser(
+        "add",
+        help="Add a site to config.yaml and store its password in macOS Keychain in one step",
+    )
+    sites_add.add_argument("site_id", nargs="?", default="", help="Optional short site name")
+    sites_add.add_argument("--url", default="", help="Site URL (e.g. https://app.example.com)")
+    sites_add.add_argument("--login-url", default="", help="Login URL if different from --url")
+    sites_add.add_argument(
+        "--mode",
+        choices=["password", "manual_sso"],
+        default="",
+        help="Sign-in mode: password (Keychain auto-login) or manual_sso (Google/SSO)",
+    )
+    sites_add.add_argument(
+        "--logged-in-url",
+        default="",
+        help="Optional URL prefix indicating a signed-in page",
+    )
+    sites_add.add_argument(
+        "--no-creds",
+        action="store_true",
+        help="Skip prompting for username/password right now",
+    )
+    sites_rm = sites_sub.add_parser(
+        "remove", help="Remove a site from config.yaml and delete its Keychain credentials"
+    )
+    sites_rm.add_argument("site_id")
+    sites_rm.add_argument(
+        "--purge-profile",
+        action="store_true",
+        help="Also delete the saved local Chromium profile directory",
+    )
     sites_set = sites_sub.add_parser(
         "set-creds", help="Store site username & password in macOS Keychain (masked)"
     )
