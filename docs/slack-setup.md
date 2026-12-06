@@ -17,7 +17,7 @@ Follow these steps once (~60 seconds) to connect Antigravity Bot to your Slack w
 2. Approve the permissions and copy the **Bot User OAuth Token** starting with `xoxb-`.
 
 ## 4. Store Both Tokens in macOS Keychain
-From the repository root (e.g. `~/Development/antigravity-bot`), store both tokens encrypted in macOS Keychain (never in a plaintext `.env` file):
+From the repository root (e.g. `~/Projects/antigravity-bot`), store both tokens encrypted in macOS Keychain (never in a plaintext `.env` file):
 
 ```bash
 .venv/bin/agy-bot secrets set slack_bot_token

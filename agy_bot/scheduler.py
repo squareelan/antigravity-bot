@@ -240,7 +240,11 @@ class ScheduledEventGateway:
         self._stop.clear()
         self._running = True
         self._task = asyncio.create_task(self._loop(), name="scheduled-event-gateway")
-        logger.info("ScheduledEventGateway started (poll=%.0fs)", self.poll_interval_sec)
+        logger.info(
+            "ScheduledEventGateway started (schedule tick=%.0fs; "
+            "Slack uses real-time Socket Mode WebSocket)",
+            self.poll_interval_sec,
+        )
 
     async def stop(self) -> None:
         self._running = False

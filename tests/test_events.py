@@ -99,3 +99,61 @@ async def test_event_bus_dedup_and_priority_order(tmp_path: Path) -> None:
     finally:
         await bus.stop()
         assert gw.stopped is True
+
+
+async def test_event_bus_concurrent_across_contexts_and_fifo_within_context(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "bot.db")
+    await db.initialize()
+    bus = EventBus(db)
+
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+    order: list[str] = []
+
+    async def handler(ev: BotEvent) -> str:
+        if ev.event_id == "sched:slow":
+            slow_started.set()
+            await release_slow.wait()
+            order.append("sched:slow")
+            return "slow"
+        order.append(ev.event_id)
+        return ev.event_id
+
+    await bus.start(handler)
+    try:
+        # Start a slow background scheduled job on context "job:hb".
+        await bus.publish(
+            BotEvent(
+                event_id="sched:slow",
+                kind=EventKind.SCHEDULE_HEARTBEAT,
+                source="scheduler",
+                priority=EventPriority.SCHEDULED,
+                context_key="job:hb",
+            )
+        )
+        await asyncio.wait_for(slow_started.wait(), timeout=2.0)
+
+        # Interactive DM on a different context MUST finish immediately while job:hb is blocked!
+        dm_res = await asyncio.wait_for(
+            bus.publish_and_wait(
+                BotEvent(
+                    event_id="slack:fast",
+                    kind=EventKind.MESSAGE_RECEIVED,
+                    source="slack",
+                    priority=EventPriority.INTERACTIVE,
+                    context_key="dm:D1",
+                )
+            ),
+            timeout=1.0,
+        )
+        assert dm_res == "slack:fast"
+        assert order == ["slack:fast"]
+
+        # Release slow job and verify queue.join() waits for everything cleanly.
+        release_slow.set()
+        await asyncio.wait_for(bus._queue.join(), timeout=2.0)
+        assert order == ["slack:fast", "sched:slow"]
+    finally:
+        await bus.stop()

@@ -1,4 +1,4 @@
-"""Slack Block Kit interactive approvals and in-flight turn cancellation (T13)."""
+"""Slack Block Kit interactive tool approvals (T13)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from agy_bot.permissions import PermissionDecision, PermissionGate, PermissionRequest
-from agy_bot.slack_stream import ACTION_CANCEL_TURN, slack_call_with_retry
+from agy_bot.slack_stream import slack_call_with_retry
 
 logger = logging.getLogger("agy_bot.slack_approvals")
 
@@ -86,11 +86,8 @@ def build_resolved_blocks(tool_name: str, summary: str, status_text: str) -> lis
     ]
 
 
-CancelTurnCallback = Callable[[str], Awaitable[None]]
-
-
 class SlackApprovalBridge:
-    """Connects PermissionGate interactive prompts and Stop buttons to Slack Block Kit."""
+    """Connects PermissionGate interactive prompts to Slack Block Kit."""
 
     def __init__(
         self,
@@ -99,13 +96,11 @@ class SlackApprovalBridge:
         allowed_user_ids: set[str],
         get_client: Callable[[], Any],
         get_fallback_channel: Callable[[], Awaitable[str]],
-        on_cancel_turn: CancelTurnCallback | None = None,
     ) -> None:
         self.permissions = permissions
         self.allowed_user_ids = allowed_user_ids
         self._get_client = get_client
         self._get_fallback_channel = get_fallback_channel
-        self._on_cancel_turn = on_cancel_turn
 
         self._session_targets: dict[str, tuple[str, str]] = {}
         self._cards: dict[str, _PostedCard] = {}
@@ -207,38 +202,7 @@ class SlackApprovalBridge:
                 )
         return applied
 
-    async def handle_cancel_action(self, body: dict[str, Any], client: Any) -> bool:
-        """Handle in-flight Stop button clicks."""
-        user_id = str((body.get("user") or {}).get("id", ""))
-        if user_id not in self.allowed_user_ids:
-            logger.warning("Blocked unauthorized cancel click from user %s", user_id)
-            return False
-
-        actions = body.get("actions") or []
-        if not actions:
-            return False
-        context_key = str(actions[0].get("value", ""))
-        if not context_key:
-            return False
-
-        if self._on_cancel_turn is not None:
-            await self._on_cancel_turn(context_key)
-
-        channel = str((body.get("channel") or {}).get("id", ""))
-        msg_ts = str((body.get("message") or {}).get("ts", ""))
-        if channel and msg_ts:
-            with contextlib.suppress(Exception):
-                await slack_call_with_retry(
-                    client.chat_update,
-                    channel=channel,
-                    ts=msg_ts,
-                    text="_Stopping..._",
-                    blocks=[],
-                )
-        return True
-
     def register_on_gateway(self, gateway: Any) -> None:
         gateway.register_action_handler(ACTION_ALLOW_ONCE, self.handle_approval_action)
         gateway.register_action_handler(ACTION_ALLOW_SESSION, self.handle_approval_action)
         gateway.register_action_handler(ACTION_DENY, self.handle_approval_action)
-        gateway.register_action_handler(ACTION_CANCEL_TURN, self.handle_cancel_action)

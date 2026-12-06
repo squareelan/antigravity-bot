@@ -42,17 +42,12 @@ async def test_approval_card_allow_deny_unauthorized_duplicate_and_timeout(tmp_p
 
     client = AsyncMock()
     client.chat_postMessage.return_value = {"ok": True, "ts": "500.1"}
-    cancelled_keys: list[str] = []
-
-    async def on_cancel(ctx_key: str) -> None:
-        cancelled_keys.append(ctx_key)
 
     bridge = SlackApprovalBridge(
         permissions=gate,
         allowed_user_ids={"U_IAN"},
         get_client=lambda: client,
         get_fallback_channel=AsyncMock(return_value="D_FALLBACK"),
-        on_cancel_turn=on_cancel,
     )
     bridge.bind_session_target("sess_1", "C_WORK", "10.0")
     gate.set_handlers(
@@ -123,24 +118,3 @@ async def test_approval_card_allow_deny_unauthorized_duplicate_and_timeout(tmp_p
     timeout_outcome = await gate.handle_request(req)
     assert timeout_outcome.decision == PermissionDecision.TIMEOUT
     assert "Timed out" in client.chat_update.call_args.kwargs["text"]
-
-    # Cancel button handler enforces allowlist and triggers callback.
-    assert (
-        await bridge.handle_cancel_action(
-            {"user": {"id": "U_EVIL"}, "actions": [{"value": "dm:D1"}]}, client
-        )
-        is False
-    )
-    assert (
-        await bridge.handle_cancel_action(
-            {
-                "user": {"id": "U_IAN"},
-                "channel": {"id": "D1"},
-                "message": {"ts": "600.1"},
-                "actions": [{"value": "dm:D1"}],
-            },
-            client,
-        )
-        is True
-    )
-    assert cancelled_keys == ["dm:D1"]

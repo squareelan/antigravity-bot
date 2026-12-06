@@ -2,6 +2,9 @@ agy:
   binary: ~/.local/bin/agy
   sandbox: true
   extra_dirs: []
+  # Optional ACP session overrides (empty keeps agy's default: gemini-4-neon / high)
+  model: ""
+  thought_level: ""
   turn_timeout_seconds: 600
   stream_limit_bytes: 16777216
 
@@ -31,11 +34,11 @@ permissions:
 
 slack:
   enabled: true
-  # Set your Slack member ID (e.g. U0123456789) before running Slack mode.
+  # Set your Slack member ID (e.g. U0123456789) in config.local.yaml before running Slack mode.
   allowed_user_ids: []
   # Optional DM or channel ID for proactive alerts; if empty, resolved via conversations.open.
   proactive_channel_id: ""
-  stream_update_interval_sec: 1.2
+  stream_update_interval_sec: 0.6
   max_chunk_chars: 3500
   watchdog_interval_sec: 30.0
 

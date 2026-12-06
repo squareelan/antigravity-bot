@@ -85,13 +85,21 @@ UpdateCallback = Callable[[AcpUpdate], Awaitable[None]]
 PermissionCallback = Callable[[PermissionRequest], Awaitable[PermissionOutcome]]
 
 
-def _scrubbed_env() -> dict[str, str]:
-    """Return process env with all Slack and Gmail IMAP secrets removed."""
-    return {
+def _scrubbed_env(workspace_dir: Path | None = None) -> dict[str, str]:
+    """Return process env with secrets removed and workspace isolated from parent git repos."""
+    env = {
         k: v
         for k, v in os.environ.items()
         if not k.startswith("SLACK_") and not k.startswith("GMAIL_IMAP_")
     }
+    if workspace_dir is not None:
+        ceiling = str(workspace_dir.resolve().parent)
+        existing = env.get("GIT_CEILING_DIRECTORIES", "")
+        parts = [p for p in existing.split(os.pathsep) if p]
+        if ceiling not in parts:
+            parts.append(ceiling)
+        env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(parts)
+    return env
 
 
 class AgyAcpEngine:
@@ -175,7 +183,7 @@ class AgyAcpEngine:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(self.workspace_dir),
-                env=_scrubbed_env(),
+                env=_scrubbed_env(self.workspace_dir),
                 limit=self.config.stream_limit_bytes,
                 start_new_session=True,
             )
@@ -244,6 +252,28 @@ class AgyAcpEngine:
             await asyncio.sleep(delay)
         await self.start()
 
+    async def _apply_session_config(self, session_id: str) -> None:
+        """Apply optional model / thought_level overrides via ACP session/set_config_option."""
+        overrides: list[tuple[str, str]] = []
+        if self.config.model.strip():
+            overrides.append(("model", self.config.model.strip()))
+        if self.config.thought_level.strip():
+            overrides.append(("thought_level", self.config.thought_level.strip()))
+        for config_id, value in overrides:
+            try:
+                await self._send_request(
+                    "session/set_config_option",
+                    {"sessionId": session_id, "configId": config_id, "value": value},
+                    timeout=10.0,
+                )
+            except EngineError as exc:
+                logger.debug(
+                    "ACP session/set_config_option(%s=%s) ignored: %s",
+                    config_id,
+                    value,
+                    exc,
+                )
+
     async def new_session(self) -> str:
         await self._ensure_running()
         resp = await self._send_request(
@@ -254,6 +284,7 @@ class AgyAcpEngine:
         session_id = str((resp.get("result") or {}).get("sessionId", ""))
         if not session_id:
             raise EngineError(f"session/new returned no sessionId: {resp}")
+        await self._apply_session_config(session_id)
         return session_id
 
     async def load_session(self, session_id: str) -> str:
@@ -273,7 +304,9 @@ class AgyAcpEngine:
         except EngineError as exc:
             raise SessionLoadError(str(exc)) from exc
         loaded = str((resp.get("result") or {}).get("sessionId", session_id))
-        return loaded or session_id
+        final_id = loaded or session_id
+        await self._apply_session_config(final_id)
+        return final_id
 
     async def prompt(
         self,

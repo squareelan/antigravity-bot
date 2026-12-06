@@ -2,9 +2,10 @@
 .venv/
 venv/
 
-# Secrets (never commit; secrets belong in macOS Keychain)
+# Secrets & personal local config overrides (never commit; tokens belong in macOS Keychain)
 .env
 .env.*
+config.local.yaml
 
 # Runtime state, personal workspace memory, logs, locks, and staged attachments
 data/

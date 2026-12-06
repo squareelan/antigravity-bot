@@ -12,6 +12,7 @@ from typing import Any
 class FakeAcpServer:
     def __init__(self) -> None:
         self._sessions: dict[str, list[str]] = {}
+        self._session_configs: dict[str, dict[str, str]] = {}
         self._session_counter = 0
         self._perm_counter = 0
         self._pending_perms: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -71,6 +72,14 @@ class FakeAcpServer:
                 )
             return
 
+        if method == "session/set_config_option":
+            sid = str(params.get("sessionId", ""))
+            cfg_id = str(params.get("configId", ""))
+            val = str(params.get("value", ""))
+            self._session_configs.setdefault(sid, {})[cfg_id] = val
+            self._emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
+            return
+
         if method == "session/cancel":
             sid = str(params.get("sessionId", ""))
             self._cancelled.add(sid)
@@ -90,6 +99,13 @@ class FakeAcpServer:
     async def _run_prompt(self, req_id: Any, sid: str, text: str) -> None:
         self._cancelled.discard(sid)
         try:
+            if text == "CONFIG_CHECK":
+                cfgs = self._session_configs.get(sid) or {}
+                pairs = ",".join(f"{k}={v}" for k, v in sorted(cfgs.items()))
+                self._emit_chunk(sid, f"CONFIG={pairs}")
+                self._emit_end(req_id, "end_turn")
+                return
+
             if text == "ENV_CHECK":
                 leaked = [
                     k for k in os.environ if k.startswith("SLACK_") or k.startswith("GMAIL_IMAP_")

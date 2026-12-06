@@ -92,6 +92,8 @@ class EventBus:
         self._seq = 0
         self._gateways: list[EventGateway] = []
         self._worker_task: asyncio.Task[None] | None = None
+        self._in_flight_tasks: set[asyncio.Task[None]] = set()
+        self._context_locks: dict[str, asyncio.Lock] = {}
         self._handler: EventHandler | None = None
         self._running = False
 
@@ -156,6 +158,11 @@ class EventBus:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
             self._worker_task = None
+        if self._in_flight_tasks:
+            for task in list(self._in_flight_tasks):
+                task.cancel()
+            await asyncio.gather(*list(self._in_flight_tasks), return_exceptions=True)
+            self._in_flight_tasks.clear()
 
     async def gateway_health(self) -> list[GatewayHealth]:
         results: list[GatewayHealth] = []
@@ -175,17 +182,36 @@ class EventBus:
             if event is None:
                 self._queue.task_done()
                 break
-            try:
+            task = asyncio.create_task(
+                self._run_event(event, fut),
+                name=f"event:{event.event_id}",
+            )
+            self._in_flight_tasks.add(task)
+            task.add_done_callback(self._in_flight_tasks.discard)
+
+    async def _run_event(
+        self,
+        event: BotEvent,
+        fut: asyncio.Future[Any] | None,
+    ) -> None:
+        assert self._handler is not None
+        lock = self._context_locks.setdefault(event.context_key, asyncio.Lock())
+        try:
+            async with lock:
                 result = await self._handler(event)
                 await self.db.update_event_status(event.event_id, "done")
                 if fut is not None and not fut.done():
                     fut.set_result(result)
-            except Exception as exc:
-                logger.exception("Event handler failed for %s (%s)", event.event_id, event.kind)
-                await self.db.update_event_status(
-                    event.event_id, "error", summary=str(exc)[:300]
-                )
-                if fut is not None and not fut.done():
-                    fut.set_exception(exc)
-            finally:
-                self._queue.task_done()
+        except asyncio.CancelledError:
+            if fut is not None and not fut.done():
+                fut.cancel()
+            raise
+        except Exception as exc:
+            logger.exception("Event handler failed for %s (%s)", event.event_id, event.kind)
+            await self.db.update_event_status(
+                event.event_id, "error", summary=str(exc)[:300]
+            )
+            if fut is not None and not fut.done():
+                fut.set_exception(exc)
+        finally:
+            self._queue.task_done()

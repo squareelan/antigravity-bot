@@ -35,7 +35,7 @@ Key design choices (see [`docs/architecture-decisions.md`](docs/architecture-dec
 ### 1. Initialize workspace files
 
 ```bash
-cd ~/Development/antigravity-bot
+cd ~/Projects/antigravity-bot
 .venv/bin/agy-bot init
 ```
 
@@ -177,7 +177,7 @@ This writes `~/Library/LaunchAgents/com.antigravity.bot.plist` (`RunAtLoad=true`
 ### macOS First-Run Troubleshooting
 
 - **Keychain access prompt**: The first time the `launchd` daemon reads tokens from macOS Keychain, macOS may prompt for access. Click **Always Allow** so restarts stay unattended.
-- **macOS TCC (`~/Documents` folder protection)**: Keep the repository outside `~/Documents` (such as `~/Development/antigravity-bot`) to avoid macOS TCC `Operation not permitted` (`EPERM`) prompts under `launchd`. If you ever run it under `~/Documents`, approve macOS Privacy & Security → Files and Folders access or relocate the directory and re-run `agy-bot service install`.
+- **macOS TCC (`~/Documents` folder protection)**: Keep the repository outside `~/Documents` (such as `~/Projects/antigravity-bot`) to avoid macOS TCC `Operation not permitted` (`EPERM`) prompts under `launchd`. If you ever run it under `~/Documents`, approve macOS Privacy & Security → Files and Folders access or relocate the directory and re-run `agy-bot service install`.
 - **Single-instance lock**: `data/bot.lock` (`fcntl.flock`) prevents running both a manual foreground `agy-bot run` and the `launchd` daemon at the same time. Run `agy-bot service uninstall` (or `launchctl bootout`) before starting a manual foreground session.
 - **Sleep/wake behavior**: When your Mac sleeps, `SlackEventGateway` and `EmailEventGateway` detect wall-clock vs monotonic drift on wake, reconnect cleanly, and catch up missed emails without alert floods; `ScheduledEventGateway` skips stale heartbeats past `misfire_grace_minutes` and guarantees at-most-once cron runs via SQLite `UNIQUE(job_id, scheduled_for)`.
 

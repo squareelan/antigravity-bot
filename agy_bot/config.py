@@ -23,6 +23,8 @@ class AgyConfig(BaseModel):
     binary: Path = Field(default_factory=lambda: Path("~/.local/bin/agy").expanduser())
     sandbox: bool = True
     extra_dirs: list[Path] = Field(default_factory=list)
+    model: str = ""
+    thought_level: Literal["", "low", "medium", "high", "xhigh"] = ""
     turn_timeout_seconds: int = Field(default=600, ge=10, le=3600)
     stream_limit_bytes: int = Field(default=16 * 1024 * 1024, ge=1024 * 1024)
 
@@ -68,7 +70,7 @@ class SlackConfig(BaseModel):
     enabled: bool = True
     allowed_user_ids: list[str] = Field(default_factory=list)
     proactive_channel_id: str = ""
-    stream_update_interval_sec: float = Field(default=1.2, ge=0.2, le=10.0)
+    stream_update_interval_sec: float = Field(default=0.6, ge=0.2, le=10.0)
     max_chunk_chars: int = Field(default=3500, ge=500, le=3900)
     watchdog_interval_sec: float = Field(default=30.0, ge=5.0, le=300.0)
 
@@ -353,14 +355,28 @@ def _load_yaml_dict(path: Path) -> dict:
     return raw
 
 
+def _deep_merge_dicts(base: dict, override: dict) -> dict:
+    """Recursively merge `override` onto `base` without mutating inputs."""
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dicts(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
 def load_app_config(
     base_dir: Path,
     *,
     require_slack_allowlist: bool = False,
 ) -> AppConfig:
-    """Load and validate config.yaml, schedules.yaml, and events.yaml."""
+    """Load and validate config.yaml (+ optional config.local.yaml), schedules.yaml, events.yaml."""
     root = base_dir.resolve()
     bot_raw = _load_yaml_dict(root / "config.yaml")
+    local_override = _load_yaml_dict(root / "config.local.yaml")
+    if local_override:
+        bot_raw = _deep_merge_dicts(bot_raw, local_override)
     schedules_raw = _load_yaml_dict(root / "schedules.yaml")
     events_raw = _load_yaml_dict(root / "events.yaml")
 
@@ -407,7 +423,9 @@ def upsert_browser_site(
             f"Invalid site_id {site_id!r}: use lowercase letters, digits, '-' or '_'"
         )
 
-    config_path = base_dir.resolve() / "config.yaml"
+    root = base_dir.resolve()
+    local_path = root / "config.local.yaml"
+    config_path = local_path if local_path.exists() else (root / "config.yaml")
     raw = _load_yaml_dict(config_path)
     browser_raw = dict(raw.get("browser") or {})
     sites_raw = dict(browser_raw.get("sites") or {})
@@ -427,23 +445,33 @@ def upsert_browser_site(
     browser_raw["sites"] = sites_raw
     raw["browser"] = browser_raw
 
-    validated = BotConfig.model_validate(raw)
+    merged = (
+        _deep_merge_dicts(_load_yaml_dict(root / "config.yaml"), raw)
+        if config_path == local_path
+        else raw
+    )
+    validated = BotConfig.model_validate(merged)
     _atomic_write_yaml(config_path, raw)
     return clean_id, validated.browser.sites[clean_id]
 
 
 def remove_browser_site(base_dir: Path, site_id: str) -> bool:
-    """Atomically remove a browser site entry from config.yaml."""
+    """Atomically remove a browser site entry from config.local.yaml / config.yaml."""
     clean_id = site_id.strip().lower()
-    config_path = base_dir.resolve() / "config.yaml"
-    raw = _load_yaml_dict(config_path)
-    browser_raw = dict(raw.get("browser") or {})
-    sites_raw = dict(browser_raw.get("sites") or {})
-    if clean_id not in sites_raw:
-        return False
-    sites_raw.pop(clean_id)
-    browser_raw["sites"] = sites_raw
-    raw["browser"] = browser_raw
-    BotConfig.model_validate(raw)
-    _atomic_write_yaml(config_path, raw)
-    return True
+    root = base_dir.resolve()
+    removed = False
+    for config_path in (root / "config.local.yaml", root / "config.yaml"):
+        if not config_path.exists():
+            continue
+        raw = _load_yaml_dict(config_path)
+        browser_raw = dict(raw.get("browser") or {})
+        sites_raw = dict(browser_raw.get("sites") or {})
+        if clean_id not in sites_raw:
+            continue
+        sites_raw.pop(clean_id)
+        browser_raw["sites"] = sites_raw
+        raw["browser"] = browser_raw
+        BotConfig.model_validate(raw)
+        _atomic_write_yaml(config_path, raw)
+        removed = True
+    return removed

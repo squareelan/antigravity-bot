@@ -28,14 +28,30 @@ def _make_engine(
     *,
     on_perm=None,
     turn_timeout_seconds: int = 10,
+    model: str = "",
+    thought_level: str = "",
 ) -> AgyAcpEngine:
     return AgyAcpEngine(
-        config=AgyConfig(turn_timeout_seconds=turn_timeout_seconds),
+        config=AgyConfig(
+            turn_timeout_seconds=turn_timeout_seconds,
+            model=model,
+            thought_level=thought_level,  # type: ignore[arg-type]
+        ),
         workspace_dir=tmp_path / "workspace",
         on_permission_request=on_perm,
         command_override=[sys.executable, "-u", str(FAKE_ACP_SCRIPT)],
         restart_backoff_sec=0.05,
     )
+
+
+async def test_session_config_options_applied_when_configured(tmp_path: Path) -> None:
+    engine = _make_engine(tmp_path, model="gemini-4-neon", thought_level="low")
+    try:
+        sid = await engine.new_session()
+        res = await engine.prompt(sid, "CONFIG_CHECK")
+        assert res.text == "CONFIG=model=gemini-4-neon,thought_level=low"
+    finally:
+        await engine.close()
 
 
 async def test_env_scrubbing_streaming_and_large_frame(

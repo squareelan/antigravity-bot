@@ -122,15 +122,11 @@ class BotRuntime:
                 app=slack_app,
             )
 
-            async def on_cancel_turn(ctx_key: str) -> None:
-                await core.handle_message(context_key=ctx_key, text="!cancel")
-
             approvals = SlackApprovalBridge(
                 permissions=permissions,
                 allowed_user_ids=set(config.bot.slack.allowed_user_ids),
                 get_client=lambda: slack.client,
                 get_fallback_channel=slack.resolve_proactive_channel,
-                on_cancel_turn=on_cancel_turn,
             )
             approvals.register_on_gateway(slack)
             permissions.set_handlers(
@@ -233,6 +229,10 @@ class BotRuntime:
 
     async def start(self) -> None:
         await self.memory.sync_index()
+        try:
+            await self.engine.start()
+        except Exception as exc:
+            logger.warning("ACP pre-warm failed at startup (will retry on first turn): %s", exc)
         await self.bus.start(self.handle_event)
 
     async def stop(self) -> None:
@@ -396,7 +396,6 @@ class BotRuntime:
             channel=channel,
             thread_ts=thread_ts,
             source_message_ts=source_ts,
-            cancel_value=event.context_key,
             update_interval_sec=self.config.bot.slack.stream_update_interval_sec,
             max_chunk_chars=self.config.bot.slack.max_chunk_chars,
         )

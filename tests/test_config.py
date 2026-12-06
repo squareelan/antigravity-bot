@@ -75,3 +75,17 @@ def test_non_mapping_yaml_rejected(tmp_path: Path) -> None:
     (tmp_path / "events.yaml").write_text("- not-a-dict\n")
     with pytest.raises(ValueError, match="Expected YAML mapping"):
         load_app_config(tmp_path)
+
+
+def test_config_local_yaml_deep_merge(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        "slack:\n  enabled: true\n  allowed_user_ids: []\n  stream_update_interval_sec: 0.6\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "config.local.yaml").write_text(
+        'slack:\n  allowed_user_ids: ["U_LOCAL"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_app_config(tmp_path, require_slack_allowlist=True)
+    assert cfg.bot.slack.allowed_user_ids == ["U_LOCAL"]
+    assert cfg.bot.slack.stream_update_interval_sec == 0.6

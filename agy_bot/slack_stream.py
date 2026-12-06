@@ -16,8 +16,6 @@ from agy_bot.slack_format import markdown_to_mrkdwn, split_mrkdwn_chunks
 
 logger = logging.getLogger("agy_bot.slack_stream")
 
-ACTION_CANCEL_TURN = "agy_cancel_turn"
-
 
 async def slack_call_with_retry(
     fn: Callable[..., Awaitable[Any]],
@@ -46,30 +44,8 @@ async def slack_call_with_retry(
             raise
 
 
-def build_streaming_blocks(text: str, *, cancel_value: str | None = None) -> list[dict[str, Any]]:
-    blocks: list[dict[str, Any]] = [
-        {"type": "section", "text": {"type": "mrkdwn", "text": text or "_Working..._"}}
-    ]
-    if cancel_value:
-        blocks.append(
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Stop"},
-                        "style": "danger",
-                        "action_id": ACTION_CANCEL_TURN,
-                        "value": cancel_value,
-                    }
-                ],
-            }
-        )
-    return blocks
-
-
 class SlackStreamResponder:
-    """Streams an in-flight ACP turn into Slack with throttled updates and overflow splitting."""
+    """Streams an in-flight ACP turn into Slack as plain mrkdwn with overflow splitting."""
 
     def __init__(
         self,
@@ -78,8 +54,7 @@ class SlackStreamResponder:
         channel: str,
         thread_ts: str = "",
         source_message_ts: str = "",
-        cancel_value: str | None = None,
-        update_interval_sec: float = 1.2,
+        update_interval_sec: float = 0.6,
         max_chunk_chars: int = 3500,
         mono_clock: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -88,7 +63,6 @@ class SlackStreamResponder:
         self.channel = channel
         self.thread_ts = thread_ts
         self.source_message_ts = source_message_ts
-        self.cancel_value = cancel_value
         self.update_interval_sec = update_interval_sec
         self.max_chunk_chars = max_chunk_chars
         self._mono = mono_clock
@@ -97,8 +71,10 @@ class SlackStreamResponder:
         self._message_ts: str = ""
         self._chunks_buffer: list[str] = []
         self._status_line: str = "_Working..._"
+        self._started_at: float = 0.0
+        self._first_chunk_at: float | None = None
         self._last_update_at: float = 0.0
-        self._posted_prefix_chunks: int = 0
+        self._has_flushed_text: bool = False
         self._reaction_added = False
 
     @property
@@ -106,6 +82,7 @@ class SlackStreamResponder:
         return self._message_ts
 
     async def start(self) -> None:
+        self._started_at = self._mono()
         if self.source_message_ts:
             with contextlib.suppress(Exception):
                 await slack_call_with_retry(
@@ -119,8 +96,7 @@ class SlackStreamResponder:
 
         post_kwargs: dict[str, Any] = {
             "channel": self.channel,
-            "text": "Working...",
-            "blocks": build_streaming_blocks(self._status_line, cancel_value=self.cancel_value),
+            "text": self._status_line,
         }
         if self.thread_ts:
             post_kwargs["thread_ts"] = self.thread_ts
@@ -135,9 +111,15 @@ class SlackStreamResponder:
 
     async def on_update(self, update: AcpUpdate) -> None:
         changed = False
+        flush_immediately = False
+
         if update.kind == "agent_message_chunk" and update.text:
             self._chunks_buffer.append(update.text)
             changed = True
+            if self._first_chunk_at is None:
+                self._first_chunk_at = self._mono()
+            if not self._has_flushed_text:
+                flush_immediately = True
         elif update.kind == "tool_call" and update.tool_title:
             self._status_line = f"_Running: {update.tool_title[:120]}..._"
             changed = True
@@ -146,24 +128,24 @@ class SlackStreamResponder:
             return
 
         now = self._mono()
-        if (now - self._last_update_at) < self.update_interval_sec:
+        if not flush_immediately and (now - self._last_update_at) < self.update_interval_sec:
             return
 
         await self._flush_live()
+        if self._chunks_buffer:
+            self._has_flushed_text = True
         self._last_update_at = self._mono()
 
     async def _flush_live(self) -> None:
         raw = "".join(self._chunks_buffer).strip()
         rendered = markdown_to_mrkdwn(raw) if raw else self._status_line
-        parts = split_mrkdwn_chunks(rendered, max_chars=min(self.max_chunk_chars, 2900))
-        # While streaming, show the latest active slice in the live message; finalize posts all.
+        parts = split_mrkdwn_chunks(rendered, max_chars=min(self.max_chunk_chars, 3500))
         preview = parts[0] if len(parts) == 1 else f"{parts[0]}\n\n_Streaming response..._"
         await slack_call_with_retry(
             self.client.chat_update,
             channel=self.channel,
             ts=self._message_ts,
-            text=preview[:3000],
-            blocks=build_streaming_blocks(preview, cancel_value=self.cancel_value),
+            text=preview,
             sleep_fn=self._sleep,
         )
 
@@ -186,7 +168,6 @@ class SlackStreamResponder:
                     channel=self.channel,
                     ts=self._message_ts,
                     text=chunks[0],
-                    blocks=[],
                     sleep_fn=self._sleep,
                 )
                 posted_ts.append(self._message_ts)
@@ -205,6 +186,21 @@ class SlackStreamResponder:
                     **kwargs,
                 )
                 posted_ts.append(str(resp.get("ts", "")))
+
+            if self._started_at > 0:
+                total_ms = int((self._mono() - self._started_at) * 1000)
+                first_ms = (
+                    int((self._first_chunk_at - self._started_at) * 1000)
+                    if self._first_chunk_at is not None
+                    else total_ms
+                )
+                logger.info(
+                    "Slack reply finished (channel=%s, first_chunk_ms=%d, total_ms=%d, chunks=%d)",
+                    self.channel,
+                    first_ms,
+                    total_ms,
+                    len(chunks),
+                )
             return posted_ts
         finally:
             await self._cleanup_reaction()
@@ -217,7 +213,6 @@ class SlackStreamResponder:
                     channel=self.channel,
                     ts=self._message_ts,
                     text=f"_{message}_",
-                    blocks=[],
                     sleep_fn=self._sleep,
                 )
         finally:

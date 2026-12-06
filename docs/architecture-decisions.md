@@ -118,7 +118,7 @@
 
 - **Decision**:
   - `agy-bot service install|uninstall|status|logs` manages `~/Library/LaunchAgents/com.antigravity.bot.plist` (`RunAtLoad=true`, `KeepAlive=true`, `ThrottleInterval=10`, explicit `PATH`, `LANG=en_US.UTF-8`, `StandardOutPath`/`StandardErrorPath`).
-  - The repository is placed outside `~/Documents` (`~/Development/antigravity-bot`) to avoid macOS TCC `EPERM` friction under `launchd`; `agy_bot/launchd.py` still emits a TCC warning if installed from inside `~/Documents`. Gate 4 (`T23`) runs the live `launchd` smoke test.
+  - The repository is placed outside `~/Documents` (`~/Projects/antigravity-bot`) to avoid macOS TCC `EPERM` friction under `launchd`; `agy_bot/launchd.py` still emits a TCC warning if installed from inside `~/Documents`. Gate 4 (`T23`) runs the live `launchd` smoke test.
 
 ---
 

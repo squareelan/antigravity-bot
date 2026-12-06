@@ -59,7 +59,6 @@ async def test_streaming_throttling_429_retry_and_overflow_split() -> None:
         channel="D1",
         thread_ts="50.0",
         source_message_ts="50.1",
-        cancel_value="dm:D1",
         update_interval_sec=1.0,
         max_chunk_chars=600,
         mono_clock=lambda: clock[0],
@@ -69,18 +68,24 @@ async def test_streaming_throttling_429_retry_and_overflow_split() -> None:
     await responder.start()
     assert responder.primary_message_ts == "100.1"
     assert client.reactions_add.call_count == 1
+    # Plain mrkdwn only — no Stop button or action blocks attached!
+    assert "blocks" not in post_calls[0]
 
-    # Rapid chunks within 1.0s throttle window should NOT trigger chat_update.
+    # First text chunk flushes immediately (hits 429 once -> sleeps 2s -> succeeds).
     await responder.on_update(AcpUpdate(session_id="s1", kind="agent_message_chunk", text="Hello "))
-    clock[0] += 0.3
-    await responder.on_update(AcpUpdate(session_id="s1", kind="agent_message_chunk", text="world"))
-    assert len(update_calls) == 0
-
-    # Advancing past throttle triggers chat_update (hits 429 once -> sleeps 2s -> succeeds).
-    clock[0] += 1.0
-    await responder.on_update(AcpUpdate(session_id="s1", kind="agent_message_chunk", text="!"))
     assert sleeps == [2.0]
     assert len(update_calls) == 1
+    assert "blocks" not in update_calls[0]
+
+    # Subsequent rapid chunk within 1.0s throttle window should NOT trigger chat_update.
+    clock[0] += 0.3
+    await responder.on_update(AcpUpdate(session_id="s1", kind="agent_message_chunk", text="world"))
+    assert len(update_calls) == 1
+
+    # Advancing past throttle triggers next chat_update.
+    clock[0] += 1.0
+    await responder.on_update(AcpUpdate(session_id="s1", kind="agent_message_chunk", text="!"))
+    assert len(update_calls) == 2
 
     # Finalize a >1500-char fenced code block -> splits across primary update + follow-up posts.
     big_code = "```python\n" + "\n".join(f"val_{i} = '{'z' * 50}'" for i in range(30)) + "\n```"
