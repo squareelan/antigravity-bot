@@ -53,3 +53,18 @@ memory:
   max_total_bootstrap_chars: 12000
   attachment_ttl_days: 7
   max_attachment_bytes: 26214400
+
+browser:
+  enabled: false
+  profiles_dir: ./data/browser-profiles
+  headless: true
+  handoff_timeout_seconds: 600
+  navigation_timeout_ms: 30000
+  # Example site entry (credentials stored in macOS Keychain via `agy-bot sites set-creds <id>`):
+  # sites:
+  #   portal:
+  #     base_url: "https://app.example.com"
+  #     login_url: "https://app.example.com/login"
+  #     auth_mode: password        # or `manual_sso` for Google/SSO sites (uses Slack handoff)
+  #     logged_in_url_prefix: "https://app.example.com/dashboard"
+  sites: {}

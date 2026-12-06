@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 import yaml
 from croniter import croniter
@@ -102,6 +103,70 @@ class MemoryConfig(BaseModel):
     max_attachment_bytes: int = Field(default=25 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
 
 
+def url_origin(url: str) -> str:
+    """Return canonical `scheme://netloc` origin (lowercased) for strict origin-locking."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Expected http(s) URL with host, got {url!r}")
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+class BrowserSiteConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str
+    login_url: str
+    auth_mode: Literal["password", "manual_sso"] = "password"
+    allowed_origins: list[str] = Field(default_factory=list)
+    username_selector: str = (
+        'input[type="email"], input[name="username"], input[name="email"], input[id*="user"]'
+    )
+    password_selector: str = 'input[type="password"]'
+    submit_selector: str = 'button[type="submit"], input[type="submit"]'
+    logged_in_selector: str = ""
+    logged_in_url_prefix: str = ""
+    post_login_wait_ms: int = Field(default=3000, ge=100, le=30000)
+
+    @field_validator("base_url", "login_url")
+    @classmethod
+    def _validate_urls(cls, value: str) -> str:
+        url_origin(value)
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _normalize_origins(self) -> BrowserSiteConfig:
+        origins = [url_origin(o) for o in self.allowed_origins if o.strip()]
+        if not origins:
+            origins = list(dict.fromkeys([url_origin(self.login_url), url_origin(self.base_url)]))
+        self.allowed_origins = list(dict.fromkeys(origins))
+        return self
+
+
+class BrowserConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    profiles_dir: Path = Path("./data/browser-profiles")
+    headless: bool = True
+    handoff_timeout_seconds: int = Field(default=600, ge=10, le=3600)
+    navigation_timeout_ms: int = Field(default=30000, ge=1000, le=120000)
+    sites: dict[str, BrowserSiteConfig] = Field(default_factory=dict)
+
+    @field_validator("sites")
+    @classmethod
+    def _validate_site_ids(
+        cls, value: dict[str, BrowserSiteConfig]
+    ) -> dict[str, BrowserSiteConfig]:
+        site_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+        normalized: dict[str, BrowserSiteConfig] = {}
+        for key, cfg in value.items():
+            clean = key.strip().lower()
+            if not site_re.match(clean):
+                raise ValueError(f"Invalid browser site id {key!r}")
+            normalized[clean] = cfg
+        return normalized
+
+
 class BotConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -112,6 +177,7 @@ class BotConfig(BaseModel):
     slack: SlackConfig = Field(default_factory=SlackConfig)
     email: EmailGatewayConfig = Field(default_factory=EmailGatewayConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    browser: BrowserConfig = Field(default_factory=BrowserConfig)
 
     def resolve_paths(self, base_dir: Path) -> BotConfig:
         base = base_dir.resolve()
@@ -123,6 +189,11 @@ class BotConfig(BaseModel):
         data = (
             self.data_dir if self.data_dir.is_absolute() else (base / self.data_dir)
         ).resolve()
+        profiles = (
+            self.browser.profiles_dir
+            if self.browser.profiles_dir.is_absolute()
+            else (base / self.browser.profiles_dir)
+        ).resolve()
         extra_dirs = [
             (p if p.is_absolute() else (base / p)).resolve() for p in self.agy.extra_dirs
         ]
@@ -131,6 +202,7 @@ class BotConfig(BaseModel):
                 "workspace_dir": workspace,
                 "data_dir": data,
                 "agy": self.agy.model_copy(update={"extra_dirs": extra_dirs}),
+                "browser": self.browser.model_copy(update={"profiles_dir": profiles}),
             }
         )
 

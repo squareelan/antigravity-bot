@@ -11,6 +11,7 @@ from agy_bot.attachments import (
     download_slack_file,
     format_attachment_prompt_note,
 )
+from agy_bot.browser_broker import BrowserAuthBroker, BrowserDriver
 from agy_bot.config import AppConfig
 from agy_bot.core import BotCore, CoreResponse
 from agy_bot.db import Database
@@ -25,6 +26,7 @@ from agy_bot.secrets import SecretKey, SecretStore
 from agy_bot.slack_approvals import SlackApprovalBridge
 from agy_bot.slack_format import markdown_to_mrkdwn, split_mrkdwn_chunks
 from agy_bot.slack_gateway import SlackEventGateway
+from agy_bot.slack_handoff import SlackHandoffBridge
 from agy_bot.slack_home import SlackAppHomeController
 from agy_bot.slack_stream import SlackStreamResponder, slack_call_with_retry
 
@@ -51,6 +53,8 @@ class BotRuntime:
         scheduler: ScheduledEventGateway | None = None,
         router: EventRouter | None = None,
         email: EmailEventGateway | None = None,
+        browser: BrowserAuthBroker | None = None,
+        handoff: SlackHandoffBridge | None = None,
     ) -> None:
         self.config = config
         self.secrets = secrets
@@ -66,6 +70,8 @@ class BotRuntime:
         self.scheduler = scheduler
         self.router = router
         self.email = email
+        self.browser = browser
+        self.handoff = handoff
 
     @classmethod
     def build(
@@ -77,6 +83,7 @@ class BotRuntime:
         command_override: list[str] | None = None,
         slack_app: Any | None = None,
         imap_factory: ImapFactory | None = None,
+        browser_driver: BrowserDriver | None = None,
         scheduler_poll_sec: float = 30.0,
     ) -> BotRuntime:
         memory = MemoryStore(config.bot.workspace_dir, db, config.bot.memory)
@@ -163,9 +170,28 @@ class BotRuntime:
 
             home.set_heartbeat_trigger(_home_trigger_heartbeat)
 
+        browser = BrowserAuthBroker(
+            config=config.bot.browser,
+            secrets=secrets,
+            driver=browser_driver,
+        )
+        handoff: SlackHandoffBridge | None = None
+        if slack is not None:
+            handoff = SlackHandoffBridge(
+                broker=browser,
+                allowed_user_ids=set(config.bot.slack.allowed_user_ids),
+                get_client=lambda: slack.client,
+                get_channel=slack.resolve_proactive_channel,
+                timeout_seconds=config.bot.browser.handoff_timeout_seconds,
+            )
+            handoff.register_on_gateway(slack)
+            browser.set_handoff_handler(handoff.request_handoff)
+
         core.set_runtime_hooks(
             get_gateway_health=bus.gateway_health,
             trigger_heartbeat=lambda: scheduler.trigger_heartbeat_now(manual=True),
+            list_sites=browser.list_sites_status,
+            browse_site=browser.visit_site,
         )
 
         router = EventRouter(
@@ -199,6 +225,8 @@ class BotRuntime:
             scheduler=scheduler,
             router=router,
             email=email,
+            browser=browser,
+            handoff=handoff,
         )
 
     async def start(self) -> None:
@@ -207,6 +235,8 @@ class BotRuntime:
 
     async def stop(self) -> None:
         await self.bus.stop()
+        if self.browser is not None:
+            await self.browser.close_all()
         await self.engine.close()
 
     async def handle_event(self, event: BotEvent) -> Any:

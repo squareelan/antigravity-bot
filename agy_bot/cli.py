@@ -13,6 +13,14 @@ import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from agy_bot.browser_broker import (
+    BrowserAuthBroker,
+    BrowserDriver,
+    HandoffDecision,
+    HandoffRequest,
+    VisitStatus,
+)
+from agy_bot.browser_mcp import run_browser_mcp_stdio
 from agy_bot.config import load_app_config
 from agy_bot.core import BotCore
 from agy_bot.db import Database
@@ -141,6 +149,110 @@ def handle_service_command(
     return 1
 
 
+def handle_sites_command(
+    args: argparse.Namespace,
+    *,
+    base_dir: Path,
+    store: SecretStore | None = None,
+    driver: BrowserDriver | None = None,
+    prompt_input: Callable[[str], str] = input,
+    prompt_secret: Callable[[str], str] = getpass.getpass,
+    out: Callable[[str], None] = print,
+) -> int:
+    """Manage local Playwright browser sites, Keychain credentials, and persistent sessions."""
+    cfg = load_app_config(base_dir)
+    secret_store = store or KeychainSecretStore()
+    broker = BrowserAuthBroker(config=cfg.bot.browser, secrets=secret_store, driver=driver)
+    action = args.sites_action
+
+    if action == "list":
+        rows = broker.list_sites_status()
+        if not rows:
+            out("No browser sites configured under `browser.sites` in config.yaml.")
+            return 0
+        for r in rows:
+            creds = "SET" if r["credentials_set"] else "MISSING"
+            prof = "ready" if r["profile_exists"] else "new"
+            out(
+                f"{r['site_id']}: mode={r['auth_mode']} creds={creds} "
+                f"profile={prof} url={r['base_url']}"
+            )
+        return 0
+
+    site_id = str(args.site_id)
+
+    if action == "set-creds":
+        username = prompt_input(f"Username / email for {site_id}: ").strip()
+        password = prompt_secret(f"Password for {site_id} (input hidden): ").strip()
+        if not username or not password:
+            out("Aborted: username and password cannot be empty.")
+            return 1
+        secret_store.set_site_credentials(site_id, username, password)
+        out(f"Stored credentials for site `{site_id}` securely in macOS Keychain.")
+        return 0
+
+    if action == "delete-creds":
+        removed = secret_store.delete_site_credentials(site_id)
+        out(
+            f"Deleted Keychain credentials for `{site_id}`."
+            if removed
+            else f"No Keychain credentials were set for `{site_id}`."
+        )
+        return 0
+
+    if action == "status":
+        res = asyncio.run(broker.check_session(site_id))
+        out(f"Site: {res.site_id} | status={res.status.value} | url={res.url or 'n/a'}")
+        if res.detail:
+            out(res.detail)
+        return 0 if res.status == VisitStatus.OK else 1
+
+    if action == "login":
+        async def _run_login() -> int:
+            try:
+                if getattr(args, "headed", False):
+                    url = await broker.open_headed_for_manual_login(site_id)
+                    out(f"Opened Chromium window at {url}.")
+                    await asyncio.to_thread(
+                        prompt_input,
+                        "Finish signing in in the browser, then press Enter to save session: ",
+                    )
+                    await broker.close_headed_window(site_id)
+                    res = await broker.check_session(site_id)
+                else:
+                    res = await broker.visit_site(site_id, allow_handoff=False)
+                out(
+                    f"Site: {res.site_id} | status={res.status.value} | "
+                    f"via={res.authenticated_via or 'none'} | url={res.url}"
+                )
+                if res.detail:
+                    out(res.detail)
+                return 0 if res.status == VisitStatus.OK else 1
+            finally:
+                await broker.close_all()
+
+        return asyncio.run(_run_login())
+
+    if action == "visit":
+        async def _run_visit() -> int:
+            try:
+                res = await broker.visit_site(
+                    site_id, path=getattr(args, "path", ""), allow_handoff=False
+                )
+                out(f"[{res.status.value}] {res.title or res.site_id} ({res.url})")
+                if res.detail:
+                    out(res.detail)
+                if res.text_excerpt:
+                    out(res.text_excerpt[:2000])
+                return 0 if res.status == VisitStatus.OK else 1
+            finally:
+                await broker.close_all()
+
+        return asyncio.run(_run_visit())
+
+    return 1
+
+
 async def run_chat_repl(
     base_dir: Path,
     *,
@@ -188,6 +300,29 @@ async def run_chat_repl(
         command_override=command_override,
     )
     core = BotCore(config=cfg, db=db, memory=memory, engine=engine, permissions=permissions)
+    browser = BrowserAuthBroker(config=cfg.bot.browser, secrets=KeychainSecretStore())
+
+    async def on_cli_handoff(req: HandoffRequest) -> HandoffDecision:
+        output_fn(f"\n[Browser sign-in needed for {req.site_id}] {req.reason}")
+        choice = (
+            await asyncio.to_thread(
+                input_fn, "[o] Open browser window to sign in / [c] Cancel: "
+            )
+        ).strip().lower()
+        if choice != "o":
+            return HandoffDecision.CANCEL
+        await browser.open_headed_for_manual_login(req.site_id, url=req.login_url)
+        await asyncio.to_thread(
+            input_fn, "Finish signing in in the browser window, then press Enter to continue: "
+        )
+        await browser.close_headed_window(req.site_id)
+        return HandoffDecision.RESUME
+
+    browser.set_handoff_handler(on_cli_handoff)
+    core.set_runtime_hooks(
+        list_sites=browser.list_sites_status,
+        browse_site=browser.visit_site,
+    )
     bus = EventBus(db)
 
     async def stream_chunk(upd: AcpUpdate) -> None:
@@ -227,6 +362,7 @@ async def run_chat_repl(
                     output_fn("")  # newline after streamed response
     finally:
         await bus.stop()
+        await browser.close_all()
         await engine.close()
     return 0
 
@@ -406,6 +542,41 @@ def build_parser() -> argparse.ArgumentParser:
         "--stderr", action="store_true", help="Read launchd.stderr.log instead of bot.log"
     )
 
+    sites = sub.add_parser(
+        "sites", help="Manage persistent local browser profiles and Keychain site credentials"
+    )
+    sites_sub = sites.add_subparsers(dest="sites_action", required=True)
+    sites_sub.add_parser("list", help="List configured sites and Keychain credential status")
+    sites_set = sites_sub.add_parser(
+        "set-creds", help="Store site username & password in macOS Keychain (masked)"
+    )
+    sites_set.add_argument("site_id")
+    sites_del = sites_sub.add_parser(
+        "delete-creds", help="Delete site credentials from macOS Keychain"
+    )
+    sites_del.add_argument("site_id")
+    sites_stat = sites_sub.add_parser(
+        "status", help="Check whether the persistent browser profile is signed in"
+    )
+    sites_stat.add_argument("site_id")
+    sites_login = sites_sub.add_parser(
+        "login", help="Sign into a site (Keychain password or --headed manual Google/SSO)"
+    )
+    sites_login.add_argument("site_id")
+    sites_login.add_argument(
+        "--headed",
+        action="store_true",
+        help="Open a visible Chromium window for one-time manual Google SSO / CAPTCHA sign-in",
+    )
+    sites_visit = sites_sub.add_parser("visit", help="Visit a site page and print readable text")
+    sites_visit.add_argument("site_id")
+    sites_visit.add_argument("--path", default="", help="Optional relative path on the site")
+
+    sub.add_parser(
+        "browser-mcp",
+        help="Run the stdio MCP server exposing configured local browser sites to agy",
+    )
+
     return parser
 
 
@@ -437,5 +608,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "service":
         return handle_service_command(args, base_dir=args.dir)
+
+    if args.command == "sites":
+        return handle_sites_command(args, base_dir=args.dir)
+
+    if args.command == "browser-mcp":
+        return asyncio.run(run_browser_mcp_stdio(args.dir))
 
     return 1

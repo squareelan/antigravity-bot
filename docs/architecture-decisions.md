@@ -19,6 +19,7 @@
 | **ADR-009** | Attachment Sandbox Boundary, Download Security & TTL Lifecycle | Accepted (Sandbox Verified T02; Unit-Verified T14, T19) | T02, T14, T16, T19 |
 | **ADR-010** | Slack App Home Dashboard & Safe Modal Editing | Accepted (Unit-Verified; Awaiting Gate 2–3) | T11, T15, T16, T19, T20 |
 | **ADR-011** | Unified Event Gateway, Priority EventBus & Gmail IMAP IDLE Watcher | Accepted (Unit-Verified; Awaiting Gate 3) | T03, T08, T11, T17, T18, T19, T20 |
+| **ADR-012** | Local Playwright Persistent Profile, Keychain Auth Broker & Slack Handoff | Accepted (Verified — Unit + Live Chromium) | `tests/test_browser_broker.py` |
 
 ---
 
@@ -163,3 +164,15 @@
      - Fetches headers + bounded plain-text preview (<=2,000 chars) strictly with **`BODY.PEEK[...]`** so unread status in Gmail is never altered.
      - Renews RFC 2177 `IDLE` every 15 minutes (well below Gmail's ~29-minute drop) and hooks into the macOS monotonic-vs-wall-clock sleep/wake detector to reconnect immediately and catch up any UIDs missed during sleep.
 - **Consequences**: Clean, extensible multi-gateway architecture with sub-second email reactivity, zero idle LLM cost, strict prompt-injection containment, and unified deduplication across every trigger source.
+
+---
+
+## ADR-012: Local Playwright Persistent Profile, Keychain Auth Broker & Slack Handoff
+
+- **Context**: Some personal workflows require visiting login-gated websites that lack an official API, while preserving strict secret isolation (never giving the LLM/agent Keychain access) and never attempting to bypass CAPTCHAs, anti-bot challenges, MFA, or Google SSO flows.
+- **Decision**:
+  1. **Persistent per-site Chromium profiles (`data/browser-profiles/<site_id>`)**: Managed by `BrowserAuthBroker` (`agy_bot/browser_broker.py`) behind a mockable `BrowserDriver` protocol + production `PlaywrightBrowserDriver`. Sessions persist `HttpOnly` cookies across runs and stay gitignored under `data/`.
+  2. **Origin-locked Keychain password broker**: Per-site credentials (`site:<site_id>:username`, `site:<site_id>:password`) live in macOS Keychain (`SecretStore`, `service="com.antigravity.bot"`) via `agy-bot sites set-creds <site_id>`. Passwords are read ONLY inside Python immediately before filling an input on an explicitly allowlisted `allowed_origins` host, redacted in `SiteCredentials.__repr__`, and never passed to `agy acp` or logs.
+  3. **Strict human-gate stop & Slack Handoff (`agy_bot/slack_handoff.py`)**: `detect_human_gate` stops immediately on Cloudflare Turnstile, reCAPTCHA, hCaptcha, Google/Microsoft/Apple SSO redirects, or MFA prompts (and whenever `auth_mode: manual_sso` expires). `SlackHandoffBridge` posts an owner-only Block Kit card with **Open browser to sign in** (launches visible headed Chromium on the same persistent profile), **I've signed in — continue** (closes headed window, flushes cookies, re-verifies session), and **Cancel** (fail-closed timeout).
+  4. **Operator & agent surface**: `!sites` and `!browse <site_id> [path] [-- <question>]` (wrapping page content in `<untrusted_webpage>` data delimiters), `agy-bot sites list|set-creds|delete-creds|status|login|visit`, and optional stdio MCP server `agy-bot browser-mcp` (verified live that `agy acp` v1.5.24 ignores `session/new` `mcpServers`, so direct `BotRuntime` commands handle live Slack handoff seamlessly while `browser-mcp` can optionally be added to `~/.gemini/antigravity/mcp_config.json`).
+- **Consequences**: Password-only sites without anti-bot checks stay logged in unattended with zero LLM password exposure; Google SSO and anti-bot sites reuse persistent cookies cleanly with one-click Slack handoff whenever human sign-in is required.
