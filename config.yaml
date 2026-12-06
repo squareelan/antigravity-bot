@@ -41,6 +41,7 @@ slack:
   stream_update_interval_sec: 0.6
   max_chunk_chars: 3500
   watchdog_interval_sec: 30.0
+  catchup_max_age_seconds: 3600
 
 email:
   enabled: false

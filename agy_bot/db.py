@@ -275,6 +275,33 @@ class Database:
 
         return await asyncio.to_thread(_op)
 
+    async def list_recent_thread_sessions(
+        self,
+        channel_id: str,
+        *,
+        since_iso: str,
+        limit: int = 20,
+    ) -> list[SessionRecord]:
+        """Return recently updated thread sessions in `channel_id` for disconnect catch-up."""
+
+        def _op() -> list[SessionRecord]:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM sessions
+                    WHERE channel_id = ? AND thread_ts != '' AND updated_at >= ?
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (channel_id, since_iso, limit),
+                ).fetchall()
+                return [SessionRecord(**dict(r)) for r in rows]
+            finally:
+                conn.close()
+
+        return await asyncio.to_thread(_op)
+
     async def delete_session(self, context_key: str) -> bool:
         def _op() -> bool:
             conn = self._connect()

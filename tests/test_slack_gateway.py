@@ -118,7 +118,7 @@ async def test_gateway_allowlist_subtypes_routing_and_dedup_ids(tmp_path: Path) 
         )
         is True
     )
-    assert sink.events[-1].event_id == "slack:Ev001"
+    assert sink.events[-1].event_id == "slack:msg:D1:2.0"
     assert sink.events[-1].kind == EventKind.MESSAGE_RECEIVED
     assert sink.events[-1].priority == EventPriority.INTERACTIVE
     assert sink.events[-1].context_key == "dm:D1"

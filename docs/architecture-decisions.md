@@ -45,7 +45,7 @@
     - Spawn in its own process group (`start_new_session=True`) with `cwd=workspace/` and scrubbed environment removing `SLACK_*` and `GMAIL_IMAP_*` secrets.
     - Configure `asyncio.create_subprocess_exec` stream `limit >= 16 MiB` to prevent `LimitOverrunError` on large diffs/tool outputs.
     - Dispatch reverse `session/request_permission` callbacks in detached `asyncio.Task`s (never blocking the stdout reader loop) so other sessions and `session/cancel` remain responsive.
-    - Clean teardown (`SIGTERM` -> grace -> `SIGKILL` via `os.killpg`), turn idle timeouts, and automatic crash respawn with backoff.
+    - Clean teardown (`SIGTERM` -> grace -> `SIGKILL` via `os.killpg`), turn idle timeouts, automatic crash respawn with backoff, and side-effect-safe 1-time mid-turn retry in `BotCore` (only when `had_tool_calls == False`; fails closed if a tool already executed).
 - **Verified Wire Contract (`T02`, Antigravity ACP Server v1.5.24)**:
   - Framing: **NDJSON** (one JSON-RPC 2.0 object per newline).
   - `initialize`: `protocolVersion: 1`, `agentCapabilities.loadSession: true`, `promptCapabilities: {image: true, audio: false, embeddedContext: true}`, `sessionCapabilities: {resume, close, load, list, additionalDirectories, fork}`, `_meta.antigravity.systemPrompt.append: true`.
@@ -62,9 +62,9 @@
 - **Context**: The bot runs locally on macOS behind NAT with no public URL/tunnel, and must survive Mac lid-close sleep/wake cycles, Slack rate limits, and large Markdown responses.
 - **Decision**:
   - Implement `SlackEventGateway` (conforming to `EventGateway`, see **ADR-011**) on `slack-bolt` (`AsyncApp` + `AsyncSocketModeHandler`) with version-controlled `slack-app-manifest.yaml` and `docs/slack-setup.md` delivered in `T11` (before Gate 2).
-  - **Event hygiene**: `ack()` immediately before slow turns; emit deterministic `event_id`s deduplicated by `EventBus` SQLite `events`; ignore `bot_id`; explicitly accept `subtype in (None, "file_share")`.
-  - **Streaming & formatting**: Code-fence-aware Markdown -> Slack `mrkdwn` conversion; throttled `chat.update` (default 1.2s); HTTP 429 `Retry-After` backoff; live overflow split >3,500 chars.
-  - **Sleep/Wake Watchdog**: Monotonic-vs-wall-clock sleep/wake detector + periodic WebSocket liveness checks forcing clean reconnect with jittered backoff.
+  - **Event hygiene & disconnect catch-up**: `ack()` immediately before slow turns; emit canonical `slack:msg:<channel>:<ts>` `event_id`s deduplicated atomically by `EventBus` SQLite `events`; ignore `bot_id`; explicitly accept `subtype in (None, "file_share")`; track persistent DM watermark `slack:dm_cursor:<channel>` in `gateway_cursors` (first boot sets watermark to latest message with zero history flood) and run bounded `conversations.history` + active DM `conversations.replies` catch-up on reconnect/restart.
+  - **Streaming & formatting**: Plain Slack `mrkdwn` (no `Stop` button), immediate first-chunk flush, throttled `chat.update` (default 0.6s), HTTP `429`/`5xx` + transient network retry with jittered backoff (fail fast on permanent `4xx`), and live overflow split >3,500 chars.
+  - **Offline startup & Sleep/Wake Watchdog**: Offline-safe `start()` degrades cleanly into watchdog reconnect instead of crash-looping; monotonic-vs-wall-clock sleep/wake detector + active `auth.test` liveness probe for silent half-open TCP drops forcing clean reconnect + catch-up with jittered backoff.
   - **Controls**: Primary human controls live in the **Slack App Home tab** and popup edit modals (see **ADR-010**); `!` commands (`!help`, `!new`, `!cancel`, `!status`, `!memory`, `!remember`, `!heartbeat`, `!jobs`, `!gateways`, `!pause`, `!resume`) remain available as fast shortcuts.
 
 ---
@@ -162,7 +162,7 @@
      - Connects to `imap.gmail.com:993` over TLS using `gmail_imap_user` from `config.yaml` and `gmail_imap_app_password` from macOS Keychain `SecretStore` (strictly isolated from `agy acp` env and redacted in logs).
      - Tracks `{"uidvalidity": int, "last_uid": int}` in SQLite `gateway_cursors`. On first boot or `UIDVALIDITY` change, initializes watermark to `UIDNEXT - 1` so existing inbox mail never causes an alert flood.
      - Fetches headers + bounded plain-text preview (<=2,000 chars) strictly with **`BODY.PEEK[...]`** so unread status in Gmail is never altered.
-     - Renews RFC 2177 `IDLE` every 15 minutes (well below Gmail's ~29-minute drop) and hooks into the macOS monotonic-vs-wall-clock sleep/wake detector to reconnect immediately and catch up any UIDs missed during sleep.
+     - Renews RFC 2177 `IDLE` every 15 minutes (well below Gmail's ~29-minute drop), hooks into the macOS monotonic-vs-wall-clock sleep/wake detector to reconnect immediately and catch up any UIDs missed during sleep, uses jittered backoff on transient drops, and classifies permanent `ImapAuthError` separately (15m recheck + single deduped owner alert).
 - **Consequences**: Clean, extensible multi-gateway architecture with sub-second email reactivity, zero idle LLM cost, strict prompt-injection containment, and unified deduplication across every trigger source.
 
 ---

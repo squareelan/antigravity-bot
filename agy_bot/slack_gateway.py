@@ -5,11 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import random
 import re
 import time
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
@@ -25,7 +24,9 @@ from agy_bot.events import (
     GatewayHealth,
     ReplyTarget,
 )
+from agy_bot.retry import compute_backoff, is_permanent_slack_auth_error
 from agy_bot.secrets import SecretKey, SecretStore
+from agy_bot.slack_stream import slack_call_with_retry
 
 logger = logging.getLogger("agy_bot.slack")
 
@@ -104,8 +105,11 @@ class SleepWakeWatchdog:
             return False
 
     def next_backoff(self) -> float:
-        base = min(2.0 ** min(self._consecutive_failures, 6), self.max_backoff_sec)
-        return base + random.uniform(0.0, min(2.0, base * 0.25))
+        return compute_backoff(
+            max(0, self._consecutive_failures - 1),
+            base_sec=2.0,
+            max_sec=self.max_backoff_sec,
+        )
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -151,18 +155,25 @@ class SlackEventGateway:
         secrets: SecretStore,
         db: Database,
         app: AsyncApp | None = None,
+        wall_clock: Callable[[], float] = time.time,
+        mono_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self.secrets = secrets
         self.db = db
         self._allowed_users = set(config.allowed_user_ids)
         self._app = app
+        self._wall_clock = wall_clock
+        self._mono_clock = mono_clock
         self._handler: AsyncSocketModeHandler | None = None
         self._sink: EventSink | None = None
         self._watchdog: SleepWakeWatchdog | None = None
         self._cached_proactive_channel: str = config.proactive_channel_id
         self._connected = False
         self._last_event_at: str | None = None
+        self._last_activity_mono: float = mono_clock()
+        self._consecutive_failures: int = 0
+        self._last_error: str = ""
         self._home_handler: HomeOpenHandler | None = None
         self._action_handlers: dict[str, ActionHandler] = {}
         self._view_handlers: dict[str, ViewSubmitHandler] = {}
@@ -245,9 +256,15 @@ class SlackEventGateway:
             is_dm=is_dm,
         )
 
-        stable_id = envelope_event_id or f"{channel}:{ts}"
+        # Canonical `(channel, ts)` key ensures live Socket Mode events, reconnect replays,
+        # and `conversations.history` catch-up fetches deduplicate atomically in SQLite.
+        if channel and ts:
+            event_id = f"slack:msg:{channel}:{ts}"
+        else:
+            event_id = f"slack:{envelope_event_id or f'{channel}:{ts}'}"
+
         bot_event = BotEvent(
-            event_id=f"slack:{stable_id}",
+            event_id=event_id,
             kind=EventKind.MESSAGE_RECEIVED,
             source=self.name,
             occurred_at=datetime.now(UTC),
@@ -270,9 +287,137 @@ class SlackEventGateway:
             is_unattended=False,
         )
         self._last_event_at = datetime.now(UTC).isoformat()
+        self._last_activity_mono = self._mono_clock()
+        if is_dm and channel and ts:
+            await self._advance_dm_cursor(channel, ts)
         if self._sink is None:
             return False
         return await self._sink.publish(bot_event)
+
+    @staticmethod
+    def _dm_cursor_key(channel: str) -> str:
+        return f"slack:dm_cursor:{channel}"
+
+    @staticmethod
+    def _parse_ts(ts: str | None) -> float:
+        try:
+            return float(ts or "0")
+        except ValueError:
+            return 0.0
+
+    async def _advance_dm_cursor(self, channel: str, ts: str) -> None:
+        key = self._dm_cursor_key(channel)
+        current = await self.db.get_cursor(key)
+        if self._parse_ts(ts) > self._parse_ts(current):
+            await self.db.set_cursor(key, ts)
+
+    async def catch_up_missed_dms(self) -> int:
+        """Catch up owner DM messages & active DM thread replies missed during disconnect."""
+        if self._app is None:
+            return 0
+        try:
+            channel = await self.resolve_proactive_channel()
+        except Exception as exc:
+            logger.warning("Skipping Slack DM catch-up (could not resolve DM channel): %s", exc)
+            return 0
+
+        cursor_key = self._dm_cursor_key(channel)
+        saved_cursor = await self.db.get_cursor(cursor_key)
+
+        if saved_cursor is None:
+            # First boot: set watermark to latest DM message so old history never floods.
+            latest_ts = f"{self._wall_clock():.6f}"
+            try:
+                hist = await slack_call_with_retry(
+                    self.client.conversations_history,
+                    channel=channel,
+                    limit=1,
+                )
+                msgs = hist.get("messages") or []
+                if msgs and msgs[0].get("ts"):
+                    latest_ts = str(msgs[0]["ts"])
+            except Exception as exc:
+                logger.warning("Failed initializing Slack DM cursor from history: %s", exc)
+            await self.db.set_cursor(cursor_key, latest_ts)
+            logger.info("Initialized Slack DM catch-up watermark (%s -> %s)", channel, latest_ts)
+            return 0
+
+        candidates: dict[str, dict[str, Any]] = {}
+        try:
+            hist = await slack_call_with_retry(
+                self.client.conversations_history,
+                channel=channel,
+                oldest=saved_cursor,
+                inclusive=False,
+                limit=50,
+            )
+            for msg in hist.get("messages") or []:
+                ts = str(msg.get("ts", ""))
+                if ts and self._parse_ts(ts) > self._parse_ts(saved_cursor):
+                    candidates[ts] = {**msg, "channel": channel, "channel_type": "im"}
+        except Exception as exc:
+            logger.warning("Slack DM history catch-up failed: %s", exc)
+
+        # Also catch up replies inside active DM threads (e.g. proactive / email alert threads).
+        since_24h = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+        recent_threads = await self.db.list_recent_thread_sessions(channel, since_iso=since_24h)
+        for sess in recent_threads:
+            try:
+                rep = await slack_call_with_retry(
+                    self.client.conversations_replies,
+                    channel=channel,
+                    ts=sess.thread_ts,
+                    oldest=saved_cursor,
+                    limit=20,
+                )
+                for msg in rep.get("messages") or []:
+                    ts = str(msg.get("ts", ""))
+                    if (
+                        ts
+                        and ts != sess.thread_ts
+                        and self._parse_ts(ts) > self._parse_ts(saved_cursor)
+                    ):
+                        candidates[ts] = {
+                            **msg,
+                            "channel": channel,
+                            "channel_type": "im",
+                            "thread_ts": str(msg.get("thread_ts") or sess.thread_ts),
+                        }
+            except Exception as exc:
+                logger.debug("Slack thread catch-up skipped for %s: %s", sess.thread_ts, exc)
+
+        if not candidates:
+            return 0
+
+        now_wall = self._wall_clock()
+        max_age = float(self.config.catchup_max_age_seconds)
+        published_count = 0
+        highest_ts = saved_cursor
+
+        for ts in sorted(candidates, key=self._parse_ts):
+            msg = candidates[ts]
+            if self._parse_ts(ts) > self._parse_ts(highest_ts):
+                highest_ts = ts
+            age_sec = now_wall - self._parse_ts(ts)
+            if age_sec > max_age:
+                logger.info(
+                    "Skipping stale missed Slack DM ts=%s (age=%.0fs > max=%ds)",
+                    ts,
+                    age_sec,
+                    int(max_age),
+                )
+                continue
+            if await self.handle_incoming_slack_event(msg, is_mention=False):
+                published_count += 1
+
+        await self._advance_dm_cursor(channel, highest_ts)
+        if published_count:
+            logger.info(
+                "Caught up %d missed Slack DM message(s) after reconnect (cursor=%s)",
+                published_count,
+                highest_ts,
+            )
+        return published_count
 
     async def resolve_proactive_channel(self) -> str:
         """Return configured proactive channel ID, or open/cache DM with primary allowed user."""
@@ -365,16 +510,36 @@ class SlackEventGateway:
         self._wire_bolt_listeners(self._app)
 
         self._handler = AsyncSocketModeHandler(self._app, app_token)
-        await self._handler.connect_async()
-        self._connected = True
+        try:
+            await self._handler.connect_async()
+            self._connected = True
+            self._consecutive_failures = 0
+            self._last_error = ""
+            self._last_activity_mono = self._mono_clock()
+            logger.info("SlackEventGateway connected via Socket Mode")
+            await self.catch_up_missed_dms()
+        except Exception as exc:
+            if is_permanent_slack_auth_error(exc):
+                raise
+            self._connected = False
+            self._consecutive_failures = 1
+            self._last_error = str(exc)
+            logger.warning(
+                "Slack Socket Mode initial connect failed (%s); starting in degraded mode "
+                "and retrying via watchdog",
+                exc,
+            )
 
         self._watchdog = SleepWakeWatchdog(
             interval_sec=self.config.watchdog_interval_sec,
             is_connected=self._check_socket_alive,
             reconnect=self._reconnect_socket,
+            wall_clock=self._wall_clock,
+            mono_clock=self._mono_clock,
         )
+        if not self._connected:
+            self._watchdog._consecutive_failures = 1
         self._watchdog.start()
-        logger.info("SlackEventGateway connected via Socket Mode")
 
     async def _check_socket_alive(self) -> bool:
         if self._handler is None:
@@ -383,10 +548,24 @@ class SlackEventGateway:
         if sm_client is None:
             return False
         is_connected_fn = getattr(sm_client, "is_connected", None)
+        alive = self._connected
         if callable(is_connected_fn):
             res = is_connected_fn()
-            return bool(await res if asyncio.iscoroutine(res) else res)
-        return self._connected
+            alive = bool(await res if asyncio.iscoroutine(res) else res)
+        if not alive:
+            return False
+
+        # Active liveness probe catches silent half-open TCP drops after Wi-Fi/VPN changes.
+        idle_sec = self._mono_clock() - self._last_activity_mono
+        if idle_sec >= (2.0 * self.config.watchdog_interval_sec) and self._app is not None:
+            try:
+                await asyncio.wait_for(self.client.auth_test(), timeout=5.0)
+                self._last_activity_mono = self._mono_clock()
+            except Exception as exc:
+                logger.warning("Slack active liveness probe failed (%s); marking unhealthy", exc)
+                self._last_error = str(exc)
+                return False
+        return True
 
     async def _reconnect_socket(self) -> None:
         if self._handler is None:
@@ -394,9 +573,22 @@ class SlackEventGateway:
         self._connected = False
         with contextlib.suppress(Exception):
             await self._handler.disconnect_async()
-        await self._handler.connect_async()
+        try:
+            await self._handler.connect_async()
+        except Exception as exc:
+            self._consecutive_failures += 1
+            self._last_error = str(exc)
+            raise
+        was_degraded = self._consecutive_failures > 0
         self._connected = True
-        logger.info("SlackEventGateway reconnected via Socket Mode")
+        self._consecutive_failures = 0
+        self._last_error = ""
+        self._last_activity_mono = self._mono_clock()
+        logger.info(
+            "SlackEventGateway %s via Socket Mode",
+            "recovered" if was_degraded else "reconnected",
+        )
+        await self.catch_up_missed_dms()
 
     async def stop(self) -> None:
         if self._watchdog is not None:
@@ -410,7 +602,18 @@ class SlackEventGateway:
 
     async def health(self) -> GatewayHealth:
         alive = await self._check_socket_alive() if self._handler is not None else self._connected
-        detail = "Connected (Socket Mode)" if alive else "Disconnected"
+        if alive:
+            reconn = self._watchdog.reconnect_count if self._watchdog is not None else 0
+            detail = (
+                f"Connected (Socket Mode, reconnects={reconn})"
+                if reconn > 0
+                else "Connected (Socket Mode)"
+            )
+        elif self._consecutive_failures > 0:
+            err_hint = f": {self._last_error[:80]}" if self._last_error else ""
+            detail = f"Reconnecting (attempt {self._consecutive_failures}{err_hint})"
+        else:
+            detail = "Disconnected"
         return GatewayHealth(
             name=self.name,
             connected=alive,

@@ -9,9 +9,8 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from slack_sdk.errors import SlackApiError
-
 from agy_bot.engine import AcpUpdate
+from agy_bot.retry import compute_backoff, is_retryable_slack_error
 from agy_bot.slack_format import markdown_to_mrkdwn, split_mrkdwn_chunks
 
 logger = logging.getLogger("agy_bot.slack_stream")
@@ -21,27 +20,31 @@ async def slack_call_with_retry(
     fn: Callable[..., Awaitable[Any]],
     *args: Any,
     max_retries: int = 4,
+    base_backoff_sec: float = 0.5,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     **kwargs: Any,
 ) -> Any:
-    """Invoke a Slack Web API coroutine, honoring HTTP 429 Retry-After backoff."""
+    """Invoke a Slack Web API coroutine, retrying 429, 5xx, and transient network errors."""
     for attempt in range(max_retries + 1):
         try:
             return await fn(*args, **kwargs)
-        except SlackApiError as exc:
-            resp = exc.response
-            status = getattr(resp, "status_code", None)
-            if status == 429 and attempt < max_retries:
-                headers = getattr(resp, "headers", None) or {}
-                retry_raw = headers.get("Retry-After") or headers.get("retry-after") or "1"
-                try:
-                    delay = max(0.1, float(retry_raw))
-                except ValueError:
-                    delay = 1.0
-                logger.warning("Slack rate limit (429); retrying after %.2fs", delay)
-                await sleep_fn(delay)
-                continue
-            raise
+        except Exception as exc:
+            retryable, retry_after = is_retryable_slack_error(exc)
+            if not retryable or attempt >= max_retries:
+                raise
+            delay = (
+                retry_after
+                if retry_after is not None
+                else compute_backoff(attempt, base_sec=base_backoff_sec, max_sec=10.0)
+            )
+            logger.warning(
+                "Transient Slack API error (%s); retry %d/%d after %.2fs",
+                type(exc).__name__,
+                attempt + 1,
+                max_retries,
+                delay,
+            )
+            await sleep_fn(delay)
 
 
 class SlackStreamResponder:

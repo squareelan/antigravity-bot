@@ -199,12 +199,24 @@ class BotRuntime:
         )
         email: EmailEventGateway | None = None
         if config.bot.email.enabled:
+            on_email_auth_failure = None
+            if slack is not None:
+
+                async def _notify_email_auth(msg: str) -> None:
+                    ch = await slack.resolve_proactive_channel()
+                    await slack_call_with_retry(
+                        slack.client.chat_postMessage, channel=ch, text=msg
+                    )
+
+                on_email_auth_failure = _notify_email_auth
+
             email = EmailEventGateway(
                 config=config.bot.email,
                 secrets=secrets,
                 db=db,
                 router=router,
                 imap_factory=imap_factory,
+                on_auth_failure=on_email_auth_failure,
             )
             bus.register_gateway(email)
 

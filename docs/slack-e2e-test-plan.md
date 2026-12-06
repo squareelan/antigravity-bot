@@ -226,3 +226,49 @@ Structured end-to-end test catalog for verifying **Antigravity Bot** live in Sla
   4. Try starting a second instance `.venv/bin/agy-bot run` → confirm it exits immediately due to `data/bot.lock`.
   5. Kill the daemon (`kill -9 <PID>`), wait ~12s, re-check `.venv/bin/agy-bot service status`, and send a Slack DM.
 - **Expected**: `launchd` automatically restarts the daemon with a new PID (`ThrottleInterval=10`), and Slack DM responds cleanly.
+
+---
+
+## Tier P7 — Failure Modes: Reconnection, Catch-Up & Retry
+
+### E2E-25: Wi-Fi Off / On While Idle (Reconnect Without Duplicates)
+- **Steps**:
+  1. Confirm bot is online via `!gateways`.
+  2. Turn Mac Wi-Fi **off** for ~35 seconds, then turn Wi-Fi back **on**.
+  3. Wait for `SlackEventGateway recovered via Socket Mode` in `bot.log`, then send `ping after wifi` in DM.
+- **Expected**: Watchdog detects disconnection or failed active liveness probe, reconnects automatically, and replies once with zero duplicate replies.
+
+### E2E-26: Wi-Fi Blip Mid-Reply (Transient Slack API Retry)
+- **Steps**: Send a prompt that takes ~5s (`List 10 Mac shortcuts`), briefly toggle Wi-Fi off for 2s while it streams, then turn Wi-Fi back on.
+- **Expected**: `slack_call_with_retry` logs `Transient Slack API error ... retry` and finishes delivering the reply cleanly once network returns.
+
+### E2E-27: Offline Daemon Boot (`launchd` Before Wi-Fi)
+- **Steps**:
+  1. Turn Mac Wi-Fi **off**.
+  2. Start `.venv/bin/agy-bot run`.
+  3. Confirm process stays alive (`starting in degraded mode and retrying via watchdog`) instead of exiting.
+  4. Turn Mac Wi-Fi **on** and send `online now?` in DM.
+- **Expected**: Daemon connects automatically via watchdog and responds cleanly without a manual restart.
+
+### E2E-28: Mid-Turn `agy acp` Crash Recovery (Side-Effect Safe)
+- **Steps**:
+  1. Find the child `agy acp` PID: `pgrep -f "agy acp"`.
+  2. Send a pure-text prompt (`Write a 3-sentence haiku about resilience`) and immediately run `kill -9 <acp_pid>`.
+- **Expected**: Because zero tool calls ran, `BotCore` logs `ACP crashed mid-turn ... respawning and retrying once`, automatically respawns `agy acp`, and delivers the reply cleanly.
+
+### E2E-29: Revoked Gmail App Password (No Alert Spam)
+- **Preconditions**: `email.enabled: true` in `config.local.yaml`.
+- **Steps**: Temporarily store a bogus `gmail_imap_app_password` and start `.venv/bin/agy-bot run`.
+- **Expected**: `!gateways` and App Home show `Auth failed — update gmail_imap_app_password in Keychain`, and exactly **one** Slack DM alert is sent (backs off 15 minutes instead of spamming).
+
+### E2E-30: Disconnect Catch-Up & Exact Deduplication
+- **Steps**:
+  1. Send `before disconnect` in DM and wait for reply (sets watermark + records `slack:msg:<ch>:<ts>`).
+  2. Stop `agy-bot run` (or turn Wi-Fi off for 1 minute).
+  3. From your phone or Slack web, send **two** DMs (`missed msg 1`, `missed msg 2`) and optionally reply inside a recent proactive alert thread.
+  4. Start `agy-bot run` (or reconnect Wi-Fi).
+- **Expected**:
+  - `bot.log` logs `Caught up 2 missed Slack DM message(s) after reconnect`.
+  - Both missed DMs are answered in chronological order (`missed msg 1` then `missed msg 2`).
+  - `before disconnect` is **not** replayed (deduped atomically via `slack:msg:<ch>:<ts>` in SQLite `events`).
+  - Restarting `agy-bot run` a second time produces **zero** duplicate replies.

@@ -26,6 +26,10 @@ class EngineError(RuntimeError):
 class EngineCrashedError(EngineError):
     """Raised when the underlying `agy acp` subprocess exits unexpectedly."""
 
+    def __init__(self, message: str, *, had_tool_calls: bool = False) -> None:
+        super().__init__(message)
+        self.had_tool_calls = had_tool_calls
+
 
 class TurnTimeoutError(EngineError):
     """Raised when an ACP turn goes idle past `turn_timeout_seconds`."""
@@ -132,6 +136,7 @@ class AgyAcpEngine:
         self._active_turns: dict[str, list[str]] = {}
         self._turn_usage: dict[str, tuple[int | None, int | None]] = {}
         self._turn_activity: dict[str, asyncio.Event] = {}
+        self._turn_had_tool_call: dict[str, bool] = {}
         self._unattended_sessions: set[str] = set()
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._permission_tasks: dict[str, set[asyncio.Task[None]]] = {}
@@ -333,6 +338,7 @@ class AgyAcpEngine:
             self._active_turns[session_id] = chunks
             self._turn_usage[session_id] = (None, None)
             self._turn_activity[session_id] = activity
+            self._turn_had_tool_call[session_id] = False
             if on_update is not None:
                 self._update_callbacks[session_id] = on_update
             if is_unattended:
@@ -362,11 +368,17 @@ class AgyAcpEngine:
                     context_used=used,
                     context_size=size,
                 )
+            except EngineCrashedError as exc:
+                raise EngineCrashedError(
+                    str(exc),
+                    had_tool_calls=self._turn_had_tool_call.get(session_id, False),
+                ) from exc
             finally:
                 self._active_turns.pop(session_id, None)
                 self._update_callbacks.pop(session_id, None)
                 self._turn_usage.pop(session_id, None)
                 self._turn_activity.pop(session_id, None)
+                self._turn_had_tool_call.pop(session_id, None)
                 self._unattended_sessions.discard(session_id)
 
     async def _await_with_idle_timeout(
@@ -529,6 +541,8 @@ class AgyAcpEngine:
                 self._turn_activity[sid].set()
             if update.kind == "agent_message_chunk" and update.text and sid in self._active_turns:
                 self._active_turns[sid].append(update.text)
+            if update.kind in ("tool_call", "tool_call_update") and sid in self._turn_had_tool_call:
+                self._turn_had_tool_call[sid] = True
             if update.kind == "usage_update" and sid in self._turn_usage:
                 self._turn_usage[sid] = (update.usage_used, update.usage_size)
             cb = self._update_callbacks.get(sid)
@@ -544,6 +558,8 @@ class AgyAcpEngine:
             sid = str(params.get("sessionId", ""))
             if sid in self._turn_activity:
                 self._turn_activity[sid].set()
+            if sid in self._turn_had_tool_call:
+                self._turn_had_tool_call[sid] = True
             req = PermissionRequest.from_acp_params(
                 req_id,
                 params,

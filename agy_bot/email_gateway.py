@@ -9,7 +9,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.header import decode_header
 from email.message import Message
@@ -20,6 +20,7 @@ import aioimaplib
 from agy_bot.config import EmailGatewayConfig
 from agy_bot.db import Database
 from agy_bot.events import BotEvent, EventKind, EventPriority, EventSink, GatewayHealth
+from agy_bot.retry import compute_backoff
 from agy_bot.router import EventRouter, IncomingEmail
 from agy_bot.secrets import SecretKey, SecretStore
 
@@ -28,10 +29,15 @@ logger = logging.getLogger("agy_bot.email")
 CURSOR_KEY = "gmail_imap"
 _UIDVALIDITY_RE = re.compile(r"UIDVALIDITY\s+(\d+)", re.IGNORECASE)
 _UIDNEXT_RE = re.compile(r"UIDNEXT\s+(\d+)", re.IGNORECASE)
+_AUTH_RETRY_SECONDS = 900.0
 
 
 class EmailGatewayConfigError(RuntimeError):
     """Raised when EmailEventGateway is enabled without required Keychain credentials."""
+
+
+class ImapAuthError(RuntimeError):
+    """Raised when Gmail IMAP rejects credentials (e.g. revoked or wrong App Password)."""
 
 
 class ImapClientProtocol(Protocol):
@@ -72,7 +78,7 @@ class AioImapClient:
         res = await imap.login(self._user, self._app_password)
         if res.result != "OK":
             await imap.logout()
-            raise RuntimeError(f"IMAP login failed: {res.result}")
+            raise ImapAuthError(f"IMAP login failed: {res.result}")
         sel = await imap.select(mailbox)
         if sel.result != "OK":
             await imap.logout()
@@ -214,6 +220,8 @@ class EmailEventGateway:
         db: Database,
         router: EventRouter,
         imap_factory: ImapFactory | None = None,
+        on_auth_failure: Callable[[str], Awaitable[None]] | None = None,
+        auth_retry_seconds: float = _AUTH_RETRY_SECONDS,
         now_fn: Callable[[], datetime] = lambda: datetime.now().astimezone(),
         wall_clock: Callable[[], float] = time.time,
         mono_clock: Callable[[], float] = time.monotonic,
@@ -223,6 +231,8 @@ class EmailEventGateway:
         self.db = db
         self.router = router
         self._imap_factory = imap_factory
+        self._on_auth_failure = on_auth_failure
+        self._auth_retry_seconds = auth_retry_seconds
         self._now = now_fn
         self._wall_clock = wall_clock
         self._mono_clock = mono_clock
@@ -235,6 +245,9 @@ class EmailEventGateway:
         self._last_event_at: str | None = None
         self._uidvalidity: int = 0
         self._last_uid: int = 0
+        self._consecutive_failures: int = 0
+        self._auth_failed: bool = False
+        self._auth_alert_sent: bool = False
 
     def _create_client(self) -> ImapClientProtocol:
         if self._imap_factory is not None:
@@ -386,11 +399,14 @@ class EmailEventGateway:
             self._task = None
 
     async def health(self) -> GatewayHealth:
-        detail = (
-            f"IMAP IDLE ({self.config.imap_user}, uid={self._last_uid})"
-            if self._connected
-            else "Disconnected"
-        )
+        if self._connected:
+            detail = f"IMAP IDLE ({self.config.imap_user}, uid={self._last_uid})"
+        elif self._auth_failed:
+            detail = "Auth failed — update gmail_imap_app_password in Keychain"
+        elif self._consecutive_failures > 0:
+            detail = f"Reconnecting (attempt {self._consecutive_failures})"
+        else:
+            detail = "Disconnected"
         return GatewayHealth(
             name=self.name,
             connected=self._connected,
@@ -399,7 +415,6 @@ class EmailEventGateway:
         )
 
     async def _run_loop(self) -> None:
-        backoff = 2.0
         idle_sec = float(self.config.idle_renew_minutes * 60)
         while not self._stop.is_set():
             client = self._create_client()
@@ -407,7 +422,9 @@ class EmailEventGateway:
             try:
                 await self.initialize_watermark(client)
                 self._connected = True
-                backoff = 2.0
+                self._consecutive_failures = 0
+                self._auth_failed = False
+                self._auth_alert_sent = False
                 await self.sync_new_messages(client)
 
                 while not self._stop.is_set():
@@ -424,12 +441,36 @@ class EmailEventGateway:
                     await self.sync_new_messages(client)
             except asyncio.CancelledError:
                 raise
+            except ImapAuthError as exc:
+                self._connected = False
+                self._auth_failed = True
+                self._consecutive_failures += 1
+                logger.error(
+                    "Gmail IMAP authentication failed (%s); waiting %.0fs before recheck",
+                    exc,
+                    self._auth_retry_seconds,
+                )
+                if not self._auth_alert_sent and self._on_auth_failure is not None:
+                    self._auth_alert_sent = True
+                    with contextlib.suppress(Exception):
+                        await self._on_auth_failure(
+                            "Gmail IMAP sign-in failed. Update your App Password in Keychain "
+                            "with `.venv/bin/agy-bot secrets set gmail_imap_app_password`."
+                        )
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), timeout=self._auth_retry_seconds)
             except Exception as exc:
                 self._connected = False
-                logger.warning("Gmail IMAP connection error: %s (retrying in %.1fs)", exc, backoff)
+                self._auth_failed = False
+                self._consecutive_failures += 1
+                delay = compute_backoff(
+                    self._consecutive_failures - 1, base_sec=2.0, max_sec=60.0
+                )
+                logger.warning(
+                    "Gmail IMAP connection error: %s (retrying in %.1fs)", exc, delay
+                )
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._stop.wait(), timeout=backoff)
-                backoff = min(backoff * 2.0, 60.0)
+                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
             finally:
                 self._connected = False
                 await client.close()

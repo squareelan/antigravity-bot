@@ -14,6 +14,7 @@ from agy_bot.config import AppConfig
 from agy_bot.db import Database
 from agy_bot.engine import (
     AgyAcpEngine,
+    EngineCrashedError,
     EngineError,
     SessionLoadError,
     TurnResult,
@@ -209,6 +210,39 @@ class BotCore:
             result = await self.engine.prompt(
                 session_id,
                 prompt_text,
+                on_update=on_update,
+                is_unattended=is_unattended,
+            )
+        except EngineCrashedError as exc:
+            if exc.had_tool_calls:
+                logger.warning(
+                    "ACP crashed mid-turn on %s after tool execution; failing closed",
+                    context_key,
+                )
+                return CoreResponse(
+                    text=(
+                        "The assistant process restarted mid-turn after running a tool. "
+                        "Re-send your message if you'd like me to try again."
+                    ),
+                    session_id=session_id,
+                    stop_reason="error",
+                )
+            logger.warning(
+                "ACP crashed mid-turn on %s before any tool calls; respawning and retrying once",
+                context_key,
+            )
+            session_id, retry_is_new = await self._ensure_session(
+                context_key, channel_id=channel_id, thread_ts=thread_ts
+            )
+            if on_session_bound is not None:
+                on_session_bound(session_id)
+            retry_prompt = stripped
+            if retry_is_new:
+                bootstrap = await self.memory.build_bootstrap_context(stripped)
+                retry_prompt = self._compose_bootstrap_prompt(bootstrap, stripped)
+            result = await self.engine.prompt(
+                session_id,
+                retry_prompt,
                 on_update=on_update,
                 is_unattended=is_unattended,
             )

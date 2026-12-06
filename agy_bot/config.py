@@ -73,6 +73,7 @@ class SlackConfig(BaseModel):
     stream_update_interval_sec: float = Field(default=0.6, ge=0.2, le=10.0)
     max_chunk_chars: int = Field(default=3500, ge=500, le=3900)
     watchdog_interval_sec: float = Field(default=30.0, ge=5.0, le=300.0)
+    catchup_max_age_seconds: int = Field(default=3600, ge=60, le=86400)
 
     @field_validator("allowed_user_ids")
     @classmethod
