@@ -40,7 +40,8 @@ def resolve_program_arguments(
     python_executable: Path | None = None,
 ) -> list[str]:
     """Resolve the `agy-bot` entrypoint inside the active virtualenv (or `python -m agy_bot`)."""
-    py = (python_executable or Path(sys.executable)).resolve()
+    # Use abspath (NOT Path.resolve()) so `.venv/bin/python` symlinks stay inside the venv!
+    py = Path(os.path.abspath(str(python_executable or Path(sys.executable))))
     candidate = py.parent / "agy-bot"
     root = str(base_dir.resolve())
     if candidate.exists() and os.access(candidate, os.X_OK):

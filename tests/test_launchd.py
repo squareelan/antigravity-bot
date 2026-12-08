@@ -55,6 +55,19 @@ def test_build_and_parse_launchd_plist_xml(tmp_path: Path) -> None:
     # Zero secret tokens in plist environment!
     assert not any("TOKEN" in k or "PASSWORD" in k or "SECRET" in k for k in env)
 
+    # Symlinked `.venv/bin/python` pointing to an external Homebrew Python must stay inside venv!
+    sys_py = tmp_path / "external_python3"
+    sys_py.write_text("", encoding="utf-8")
+    venv_py_link = fake_venv_bin / "python"
+    venv_py_link.symlink_to(sys_py)
+    plist_symlink = build_launchd_plist(
+        base_dir=tmp_path,
+        logs_dir=logs_dir,
+        home_dir=Path("/Users/tester"),
+        python_executable=venv_py_link,
+    )
+    assert plist_symlink["ProgramArguments"][0] == str(fake_cli)
+
 
 def test_launchd_manager_install_status_uninstall_idempotent(tmp_path: Path) -> None:
     calls: list[list[str]] = []
