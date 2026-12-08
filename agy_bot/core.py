@@ -11,6 +11,7 @@ from typing import Any
 
 from agy_bot.assistant import AssistantService, WorkingMemoryFullError
 from agy_bot.browser_broker import BrowserVisitResult, VisitStatus
+from agy_bot.charts import ChartSpec, parse_and_strip_charts
 from agy_bot.config import AppConfig, UserRole
 from agy_bot.db import Database, SessionRecord, SuggestionRecord
 from agy_bot.directives import (
@@ -89,6 +90,7 @@ class CoreResponse:
     is_command: bool = False
     created_suggestions: tuple[SuggestionRecord, ...] = ()
     inline_footer: str = ""
+    charts: tuple[ChartSpec, ...] = ()
 
 
 def _wrap_stream_filter(
@@ -346,6 +348,7 @@ class BotCore:
 
         visible_text, actions = parse_and_strip_actions(result.text)
         visible_text = strip_all_action_blocks(visible_text)
+        visible_text, charts = parse_and_strip_charts(visible_text)
         created_suggestions: tuple[SuggestionRecord, ...] = ()
         if self.assistant is not None and actions:
             apply_res = await self.assistant.apply_agent_actions(
@@ -363,6 +366,7 @@ class BotCore:
             suppressed=suppressed,
             stop_reason=result.stop_reason,
             created_suggestions=created_suggestions,
+            charts=tuple(charts),
         )
 
     async def handle_message(
@@ -448,6 +452,7 @@ class BotCore:
         turn_result, session_id, observed_rev = result
 
         visible_text, actions = parse_and_strip_actions(turn_result.text)
+        visible_text, charts = parse_and_strip_charts(visible_text)
         effective_turn_tainted = sticky_tainted or bool(turn_result.read_untrusted)
         created_suggestions: tuple[SuggestionRecord, ...] = ()
         inline_footer = ""
@@ -509,6 +514,7 @@ class BotCore:
             rolled_over=rolled_over,
             created_suggestions=created_suggestions,
             inline_footer=inline_footer,
+            charts=tuple(charts),
         )
 
     async def _prepare_turn_prompt(

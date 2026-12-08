@@ -14,8 +14,9 @@ from agy_bot.assistant import (
     _matches_static_pattern,
     is_valid_email_address,
 )
+from agy_bot.charts import ChartSpec, render_charts_safe
 from agy_bot.db import AlertCardRecord, Database, SuggestionRecord
-from agy_bot.slack_format import markdown_to_mrkdwn, split_mrkdwn_chunks
+from agy_bot.slack_format import markdown_to_slack_block_pages
 from agy_bot.slack_stream import slack_call_with_retry
 
 logger = logging.getLogger("agy_bot.slack_feedback")
@@ -202,6 +203,39 @@ class SlackFeedbackController:
     ) -> None:
         self._on_home_refresh = callback
 
+    async def upload_charts(
+        self,
+        *,
+        channel: str,
+        charts: Sequence[ChartSpec],
+        thread_ts: str = "",
+    ) -> int:
+        """Render and upload PNG charts to Slack via `files_upload_v2` (non-fatal on scope err)."""
+        if not charts:
+            return 0
+        rendered = render_charts_safe(charts)
+        if not rendered:
+            return 0
+        client = self._get_client()
+        uploaded = 0
+        for filename, title, png_bytes in rendered:
+            kwargs: dict[str, Any] = {
+                "channel": channel,
+                "content": png_bytes,
+                "filename": filename,
+                "title": title,
+            }
+            if thread_ts:
+                kwargs["thread_ts"] = thread_ts
+            try:
+                await slack_call_with_retry(client.files_upload_v2, **kwargs)
+                uploaded += 1
+            except Exception as exc:
+                logger.warning("Chart upload failed for %s (%s): %s", filename, channel, exc)
+                if "missing_scope" in str(exc).lower():
+                    break
+        return uploaded
+
     async def post_proactive_alert(
         self,
         *,
@@ -212,25 +246,27 @@ class SlackFeedbackController:
         subject: str = "",
         job_id: str = "",
         channel_id: str = "",
+        charts: Sequence[ChartSpec] = (),
     ) -> tuple[str, str, str]:
-        """Post a proactive alert split into <=2900-char Block Kit chunks with feedback buttons.
+        """Post a rich Block Kit proactive alert (headers, dividers, tables, charts, feedback).
 
         Returns `(channel_id, root_ts, alert_id)`.
         """
         client = self._get_client()
         channel = channel_id.strip() or await self._resolve_channel()
-        body = markdown_to_mrkdwn(text)
+        raw_text = text.strip()
         if event_kind == "email.received":
             label = (sender or sender_addr or "Unknown sender").strip()
             subj = (subject or "(no subject)").strip()
-            body = f"*New email from {label}* — {subj}\n\n{body}"
+            raw_text = f"**New email from {label}** — {subj}\n\n{raw_text}"
 
-        chunks = [
-            c
-            for c in split_mrkdwn_chunks(body, max_chars=MAX_SECTION_TEXT_CHARS)
-            if c.strip()
-        ]
-        if not chunks:
+        pages = markdown_to_slack_block_pages(
+            raw_text,
+            max_section_chars=MAX_SECTION_TEXT_CHARS,
+            max_blocks_per_page=38,
+            max_chars_per_page=MAX_SECTION_TEXT_CHARS,
+        )
+        if not pages:
             return channel, "", ""
 
         alert_id = f"alt_{uuid.uuid4().hex[:8]}"
@@ -239,17 +275,21 @@ class SlackFeedbackController:
 
         root_ts = ""
         final_ts = ""
-        for idx, chunk in enumerate(chunks):
-            is_last = idx == len(chunks) - 1
-            blocks = build_alert_chunk_blocks(
-                chunk,
-                alert_id=alert_id,
-                include_actions=is_last,
-                can_mute_sender=can_mute,
-            )
+        for idx, (page_blocks, fallback_text) in enumerate(pages):
+            is_last = idx == len(pages) - 1
+            blocks = list(page_blocks)
+            if is_last:
+                # Reuse action-row builder cleanly without duplicating section text.
+                action_tail = build_alert_chunk_blocks(
+                    "placeholder",
+                    alert_id=alert_id,
+                    include_actions=True,
+                    can_mute_sender=can_mute,
+                )
+                blocks.extend(b for b in action_tail if b.get("type") == "actions")
             kwargs: dict[str, Any] = {
                 "channel": channel,
-                "text": chunk,
+                "text": fallback_text,
                 "blocks": blocks,
             }
             if idx > 0 and root_ts:
@@ -260,6 +300,12 @@ class SlackFeedbackController:
                 root_ts = ts
             if is_last:
                 final_ts = ts
+
+        if charts:
+            # Post visual charts directly into the target channel (inline visibility!)
+            # when posting to a dedicated channel, or in the thread if it's a multi-page DM.
+            chart_thread = "" if channel_id.strip() else (root_ts if len(pages) > 1 else "")
+            await self.upload_charts(channel=channel, charts=charts, thread_ts=chart_thread)
 
         if final_ts:
             await self.db.upsert_alert_card(

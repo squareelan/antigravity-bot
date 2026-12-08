@@ -428,6 +428,7 @@ class BotRuntime:
                         subject=str(event.payload.get("subject") or ""),
                         job_id=str(job_id or event.payload.get("rule_id") or ""),
                         channel_id=target_channel,
+                        charts=resp.charts,
                     )
                 else:
                     posted_ch, posted_ts = await self._post_proactive_to_slack(
@@ -592,6 +593,12 @@ class BotRuntime:
                 is_tainted=is_tainted,
             )
             await responder.finish(resp.text, cancelled=(resp.stop_reason == "cancelled"))
+            if self.feedback is not None and resp.charts:
+                await self.feedback.upload_charts(
+                    channel=channel,
+                    charts=resp.charts,
+                    thread_ts=thread_ts,
+                )
             if self.feedback is not None and resp.created_suggestions:
                 await self.feedback.post_suggestion_cards(
                     resp.created_suggestions,
