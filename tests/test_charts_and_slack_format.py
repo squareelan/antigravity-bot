@@ -116,27 +116,44 @@ def test_markdown_to_mrkdwn_tables_bullets_and_italics() -> None:
     assert "ASX    | $32.16" in out
 
 
-def test_markdown_to_slack_block_pages_headers_and_dividers() -> None:
+def test_markdown_to_slack_block_pages_headers_dividers_and_native_tables() -> None:
     md = (
         "# Daily Investing Brief\n"
         "*Overview subtitle*\n\n"
         "---\n\n"
         "## 1. Macro Regime\n"
-        "- QQQ above 200-DMA\n\n"
-        "## 2. Signals\n"
-        "| Ticker | Action |\n"
+        "| Indicator | Reading |\n"
         "| --- | --- |\n"
-        "| SEZL | Buy |\n"
+        "| QQQ vs 200D | Below |\n\n"
+        "## 2. Buy / Sell Signals\n"
+        "| Ticker | Action | R:R | Note |\n"
+        "| --- | --- | --- | --- |\n"
+        "| **SEZL** | 🟢 Buy | 2.2:1 | Starter / CSP `$140` |\n"
+        "| **ORCL** | 🟡 Watch |  | Wait past earnings |\n"
     )
     pages = markdown_to_slack_block_pages(md)
-    assert len(pages) == 1
-    blocks, fallback = pages[0]
-    types = [b["type"] for b in blocks]
-    assert types[0] == "header"
-    assert blocks[0]["text"]["text"] == "Daily Investing Brief"
-    assert "divider" in types
-    assert "section" in types
-    assert "Daily Investing Brief" in fallback
+    # Two native tables must split cleanly across two pages (Slack allows max 1 table per message),
+    # carrying "## 2. Buy / Sell Signals" with the second table!
+    assert len(pages) == 2
+
+    blocks_p1, fallback_p1 = pages[0]
+    types_p1 = [b["type"] for b in blocks_p1]
+    assert types_p1[0] == "header"
+    assert blocks_p1[0]["text"]["text"] == "Daily Investing Brief"
+    assert types_p1.count("table") == 1
+    assert "Daily Investing Brief" in fallback_p1
+
+    blocks_p2, _ = pages[1]
+    types_p2 = [b["type"] for b in blocks_p2]
+    assert types_p2.count("table") == 1
+    assert blocks_p2[0]["type"] == "section"
+    assert "Buy / Sell Signals" in blocks_p2[0]["text"]["text"]
+    tbl = next(b for b in blocks_p2 if b["type"] == "table")
+    assert len(tbl["rows"]) == 3
+    # Header row cells are bold rich_text; empty cell becomes "—"; Note column wraps.
+    assert tbl["rows"][0][0]["elements"][0]["elements"][0]["style"] == {"bold": True}
+    assert tbl["rows"][2][2]["elements"][0]["elements"][0]["text"] == "—"
+    assert tbl["column_settings"][3]["is_wrapped"] is True
 
 
 async def test_proactive_alert_uploads_charts_and_handles_missing_scope(tmp_path: Path) -> None:
