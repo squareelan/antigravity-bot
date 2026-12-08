@@ -299,7 +299,9 @@ class BotCore:
             extra_rules.append(
                 f"- Scoped Google Sheets updates (`gsheets mutate write` and `gsheets mutate "
                 f"append` ONLY, one command at a time, no chaining) are allowed strictly for "
-                f"spreadsheet ID(s): {ids_str}. Never run destructive sheet commands "
+                f"spreadsheet ID(s): {ids_str}. Always wrap cell-data arguments in SINGLE QUOTES "
+                f"('...') using `|` for row breaks (never double-quote strings containing `$`, "
+                f"never use `$'\\n'` or raw newlines). Never run destructive sheet commands "
                 f"(`delete`, `clear`, `delete-rows`, `share`) or edit any other spreadsheet."
             )
             external_state_rule = (
