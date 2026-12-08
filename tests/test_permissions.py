@@ -874,17 +874,31 @@ async def test_unattended_scoped_network_aside_and_gsheets_grants(tmp_path: Path
         "unattended_network_read_blocked",
     )
 
+    # ACP emits tool_kind="execute" for call_mcp_tool; Aside MCP must not be misclassified as shell!
     aside_default = PermissionRequest(
         request_id="u2",
         session_id="s_u",
         tool_name="call_mcp_tool",
-        tool_kind="other",
-        tool_title="Aside",
-        args={"ServerName": "aside", "ToolName": "repl"},
+        tool_kind="execute",
+        tool_title="MCP Tool browser_profiles",
+        args={"ServerName": "aside", "ToolName": "browser_profiles"},
         options=DEFAULT_OPTIONS,
         is_unattended=True,
     )
     assert gate.evaluate_policy(aside_default) == (PolicyAction.DENY, "unattended_aside_blocked")
+
+    other_mcp = PermissionRequest(
+        request_id="u2b",
+        session_id="s_u",
+        tool_name="call_mcp_tool",
+        tool_kind="execute",
+        tool_title="MCP Tool other",
+        args={"ServerName": "stitch", "ToolName": "create_project"},
+        options=DEFAULT_OPTIONS,
+        is_unattended=True,
+        allow_aside_read=True,
+    )
+    assert gate.evaluate_policy(other_mcp) == (PolicyAction.DENY, "unattended_mcp_blocked")
 
     gs_write_default = PermissionRequest(
         request_id="u3",

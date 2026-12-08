@@ -727,6 +727,8 @@ class PermissionGate:
         return resolved.is_relative_to(self.workspace_dir)
 
     def _is_shell_tool(self, req: PermissionRequest) -> bool:
+        if req.tool_name == "call_mcp_tool" or _is_aside_mcp_request(req):
+            return False
         return req.tool_name in _SHELL_TOOL_NAMES or req.tool_kind == "execute"
 
     def _is_write_tool(self, req: PermissionRequest) -> bool:
@@ -886,6 +888,12 @@ class PermissionGate:
 
         # 3. Unattended guard (scheduled heartbeats / cron / incoming email / consolidation).
         if req.is_unattended:
+            if _is_aside_mcp_request(req):
+                if req.allow_aside_read:
+                    return PolicyAction.ALLOW, "unattended_scoped_aside_read"
+                return PolicyAction.DENY, "unattended_aside_blocked"
+            if req.tool_name == "call_mcp_tool":
+                return PolicyAction.DENY, "unattended_mcp_blocked"
             if self._is_shell_tool(req):
                 cmd = req.command_line()
                 for pat in _UNATTENDED_BLOCKED_SHELL_PATTERNS:
@@ -910,10 +918,6 @@ class PermissionGate:
                 if req.allow_network_read:
                     return PolicyAction.ALLOW, "unattended_scoped_network_read"
                 return PolicyAction.DENY, "unattended_network_read_blocked"
-            if _is_aside_mcp_request(req):
-                if req.allow_aside_read:
-                    return PolicyAction.ALLOW, "unattended_scoped_aside_read"
-                return PolicyAction.DENY, "unattended_aside_blocked"
 
         # 4. Non-admin role policy (strictly enforced before admin surface/taint ASK rules).
         if req.user_role == UserRole.NORMAL:
