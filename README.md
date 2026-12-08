@@ -16,11 +16,17 @@ Scheduled Jobs    ──┘        │                                         �
 Key design choices (see [`docs/architecture-decisions.md`](docs/architecture-decisions.md)):
 
 - **Engine**: Single persistent `agy acp --sandbox` subprocess (JSON-RPC 2.0 NDJSON over stdio) multiplexing concurrent sessions with scrubbed environment variables and automatic crash respawn.
-- **Slack + App Home UI**: Outbound-only Slack Socket Mode with live streaming (`chat.update`), Block Kit tool approval cards, file attachments staged in `workspace/.attachments/`, and a Slack **App Home** visual dashboard with safe Markdown edit modals.
+- **Adaptive Assistant Memory, Priorities & Learning**:
+  - **Short-term working memory** (active focus, `waiting_on`, context; cap 15 with auto-expiry and zero-overhead active-DM live refresh without `!new`).
+  - **Ranked priorities (`P0`/`P1`/`P2`)** integrated into active-hours email triage, morning briefings, and heartbeats.
+  - **Curated long-term memory** (facts, contacts, projects, non-policy preferences, lessons) stored in SQLite Migration v2 and mirrored into a lossless managed section of `workspace/MEMORY.md` + FTS5 search.
+  - **3-Tier Hybrid autonomy with audit & state-matched Undo**: Tier 1 auto-applies clean trusted DM updates (with inline 1-line footer + `!undo`), Tier 2 applies explicit admin commands/buttons immediately, and Tier 3 stages `SOUL.md`/`USER.md`/`HEARTBEAT.md` edits, Signal 4 read-only allowlists, agent-proposed email filters, and any untrusted-input candidate as Slack Approve/Dismiss cards.
+  - **Four learning signals**: (1) conversational learning via stripped trailing `<ollie_actions>` directives, (2) proactive alert feedback cards (`Useful` / `Too noisy` / `Mute sender` + 1-click Undo), (3) daily two-pass provenance-isolated consolidation (`18:00` local, `180m` grace, plus manual `!consolidate`), and (4) narrow read-only approval-pattern allowlist suggestions (`sandboxed_confirm` clean admin turns only).
+- **Slack + App Home UI**: Outbound-only Slack Socket Mode with live streaming (`chat.update`), Block Kit tool approval cards, proactive alert feedback cards, Tier 3 suggestion cards, file attachments staged in `workspace/.attachments/`, and a Slack **App Home** dashboard showing Active Focus, Top Priorities, Pending Suggestions, Recent Learned Changes (with 1-click Undo), and safe Markdown edit modals.
 - **Multi-Gateway Events**: Unified `EventGateway` protocol feeding a durable SQLite-deduplicated priority `EventBus` (`INTERACTIVE > REALTIME > SCHEDULED > MAINTENANCE`):
-  - `SlackEventGateway` — DMs, thread replies, channel `@mentions`, interactive buttons/modals, and macOS sleep/wake watchdog.
-  - `ScheduledEventGateway` — Heartbeats (`HEARTBEAT.md`), named cron briefings (`schedules.yaml`), quiet hours, at-most-once misfire guard, and attachment TTL cleanup.
-  - `EmailEventGateway` — Gmail IMAP IDLE (`BODY.PEEK[]` so unread flags never change), `UIDVALIDITY` watermark, zero-token pre-LLM filtering (`events.yaml`), prompt-injection containment, and wake catch-up.
+  - `SlackEventGateway` — DMs, thread replies, channel `@mentions`, interactive buttons/modals, strict shared-channel privacy isolation, fail-closed proactive DM resolver, and macOS sleep/wake watchdog.
+  - `ScheduledEventGateway` — Heartbeats (`HEARTBEAT.md`), named cron briefings (`schedules.yaml`), daily two-pass consolidation (`18:00` local), quiet hours, at-most-once misfire guard, and attachment TTL cleanup.
+  - `EmailEventGateway` — Gmail IMAP IDLE (`BODY.PEEK[]` so unread flags never change), `UIDVALIDITY` watermark, zero-token pre-LLM filtering (`events.yaml` + live learned mute/VIP overrides), prompt-injection containment, and wake catch-up.
 - **Secret Hygiene**: Gateway tokens and Gmail App Password live only in **macOS Keychain** (`service="com.antigravity.bot"`), never in `.env` files, scrubbed from `agy acp` child processes, and dynamically redacted from rotating logs.
 
 ## Requirements
@@ -102,25 +108,33 @@ On first boot, `EmailEventGateway` records `UIDNEXT - 1` as its watermark so exi
 ## Daily Use: Slack App Home & Commands
 
 Open the **Home** tab of Antigravity Bot in Slack to:
-- View live gateway status (`Slack`, `Scheduler`, `Gmail`), recent scheduled runs, and recent tool approvals.
+- View live gateway status (`Slack`, `Scheduler`, `Gmail`), Active Focus, Top Priorities, Pending Suggestions (Approve/Dismiss synced with DM cards), Recent Learned Changes (1-click Undo), recent scheduled runs, and recent tool approvals.
 - Pause or resume proactive alerts, trigger an immediate heartbeat, or reset your DM session.
-- Edit `USER.md`, `MEMORY.md`, and `HEARTBEAT.md` directly in Slack modals (files over 3,000 characters automatically switch to safe append mode to prevent truncation).
+- Edit `SOUL.md`, `USER.md`, `MEMORY.md`, and `HEARTBEAT.md` directly in Slack modals (files over 3,000 characters automatically switch to safe append mode to prevent truncation; saving immediately refreshes open DM sessions on the next turn).
 
-Quick `!` commands available in DM, threads, or local `chat`:
+Quick `!` commands available in your private 1:1 admin DM or local `chat` (personal/operator commands are refused on shared Slack channels and restricted to admin users):
 
 | Command | Action |
 | :--- | :--- |
 | `!help` | List available commands |
-| `!status` | Engine, proactive state, active session, memory count, and last job run |
+| `!status` | Engine, proactive state, active session, priorities/focus/suggestions counts, and last run |
 | `!new` | Start a fresh session and clear session-scoped tool approvals |
 | `!cancel` | Cancel an in-flight turn in the current DM or thread |
-| `!memory <query>` | Search indexed workspace Markdown via SQLite FTS5 |
+| `!priorities [add <P0\|P1\|P2> <title> \| done <id\|text> \| rm <id> \| set <id> <rank>]` | View or manage ranked priorities |
+| `!focus [add <focus\|waiting_on\|context> <text> \| done <id\|text> \| clear]` | View or manage short-term working memory |
+| `!memory <query>` | Search indexed workspace Markdown (including managed long-term memories) via SQLite FTS5 |
 | `!remember <note>` | Append a timestamped note to `workspace/memory/YYYY-MM-DD.md` |
-| `!jobs` | Show configured heartbeat/cron jobs and recent runs |
+| `!changes [limit]` / `!undo [change_id]` | View recent learned changes or safely revert by state-matched Undo |
+| `!suggestions [approve <id> \| dismiss <id>]` | Review, approve, or dismiss staged Tier 3 suggestions |
+| `!mute <email\|@domain>` / `!unmute <email\|@domain>` | Manage live learned email mute filters (blocks bare consumer domains like `@gmail.com`) |
+| `!vip [add <email\|@domain> \| rm <email\|@domain>]` | View or manage live learned email VIP senders |
+| `!allowlist [revoke <id>]` | View or revoke approved Signal 4 read-only tool allowlist rules |
+| `!consolidate` | Run an immediate two-pass adaptive memory consolidation |
+| `!jobs` | Show configured heartbeat, consolidation, and cron jobs plus recent runs |
 | `!heartbeat` | Trigger an immediate heartbeat check |
 | `!gateways` | Show live connection state of registered gateways |
 | `!sites` | Show configured local browser sites and Keychain credential status |
-| `!browse <site_id> [path] [-- <question>]` | Visit a site using its persistent local browser profile (with Slack sign-in handoff if needed) |
+| `!browse <site_id> [path] [-- <question>]` | Visit a site using its persistent local browser profile (questions run in isolated tainted sessions) |
 | `!pause` / `!resume` | Pause or resume proactive scheduled checks |
 
 ## CLI Reference
@@ -184,7 +198,7 @@ This writes `~/Library/LaunchAgents/com.antigravity.bot.plist` (`RunAtLoad=true`
 ## Configuration Files
 
 - `config.yaml` — `agy` binary & sandbox settings, permission allowlists/denylists, Slack allowlist & streaming settings, Gmail IMAP settings, memory budgets.
-- `schedules.yaml` — `quiet_hours`, `heartbeat` interval & grace window, `maintenance` interval, and named `jobs` (cron expressions evaluated in local timezone).
+- `schedules.yaml` — `quiet_hours`, `heartbeat` interval & grace window, `maintenance` interval, `consolidation` daily two-pass schedule (`18:00`, `180m` grace), and named `jobs` (cron expressions evaluated in local timezone).
 - `events.yaml` — Pre-LLM `email_filters` (`skip_bulk_and_lists`, `skip_self_sent`, `ignore_senders`, `vip_senders`) and `routes` prompt templates.
 
 ## Running Tests & Lint

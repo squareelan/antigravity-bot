@@ -127,3 +127,46 @@ async def test_cron_misfire_catchup_at_most_once_across_restart(tmp_path: Path) 
     )
     gw3._sink = sink
     assert await gw3.tick_once() == ["maintenance"]
+
+
+async def test_daily_consolidation_schedule_grace_overlap_and_manual_trigger(
+    tmp_path: Path,
+) -> None:
+    from agy_bot.config import ConsolidationConfig
+    from agy_bot.events import EventKind
+
+    db = Database(tmp_path / "bot_cons.db")
+    await db.initialize()
+    sink = _Sink()
+
+    cfg = SchedulesConfig(
+        quiet_hours=QuietHoursConfig(start="22:00", end="08:00"),
+        heartbeat=HeartbeatConfig(enabled=False),
+        maintenance=MaintenanceConfig(enabled=False),
+        consolidation=ConsolidationConfig(
+            enabled=True, cron="0 18 * * *", misfire_grace_minutes=180
+        ),
+        jobs=[],
+    )
+
+    # Wakes at 19:30 (90m after 18:00 -> within 180m grace) -> emits SCHEDULE_CONSOLIDATION!
+    t1 = datetime(2026, 12, 7, 19, 30, tzinfo=LA)
+    gw = ScheduledEventGateway(
+        config=cfg, db=db, workspace_dir=tmp_path / "workspace", now_fn=lambda: t1
+    )
+    gw._sink = sink
+    assert await gw.tick_once() == ["consolidation"]
+    assert len(sink.events) == 1
+    assert sink.events[0].kind == EventKind.SCHEDULE_CONSOLIDATION
+    assert sink.events[0].payload["manual"] is False
+
+    # Overlap guard prevents duplicate while in-flight, and UNIQUE job_runs prevents duplicate
+    # even after mark_job_finished for the same 18:00 slot!
+    assert await gw.trigger_consolidation_now(manual=True) is False
+    gw.mark_job_finished("consolidation")
+    assert await gw.tick_once() == []
+
+    # Manual trigger works cleanly once finished.
+    assert await gw.trigger_consolidation_now(manual=True) is True
+    assert sink.events[-1].kind == EventKind.SCHEDULE_CONSOLIDATION
+    assert sink.events[-1].payload["manual"] is True

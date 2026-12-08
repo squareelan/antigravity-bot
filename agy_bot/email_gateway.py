@@ -363,6 +363,7 @@ class EmailEventGateway:
                     "uidvalidity": self._uidvalidity,
                     "message_id": parsed.message_id,
                     "sender": parsed.sender,
+                    "sender_address": parsed.sender_address,
                     "subject": parsed.subject,
                     "date": parsed.date,
                     "is_vip": decision.is_vip,

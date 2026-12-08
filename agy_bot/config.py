@@ -6,6 +6,7 @@ import contextlib
 import os
 import re
 import tempfile
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -15,6 +16,14 @@ from croniter import croniter
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+class UserRole(StrEnum):
+    """Per-user authorization level for Slack and PermissionGate."""
+
+    ADMIN = "admin"
+    FAMILY = "family"
+    NORMAL = "normal"
 
 
 class AgyConfig(BaseModel):
@@ -62,6 +71,26 @@ class PermissionsConfig(BaseModel):
         ]
     )
     unattended_allow_drafts: bool = True
+    family_calendar_ids: list[str] = Field(default_factory=list)
+    family_gmail_label: str = "Family"
+    family_allow_write: bool = True
+    normal_allowed_tools: list[str] = Field(
+        default_factory=lambda: [
+            "search_web",
+            "read_url_content",
+        ]
+    )
+
+    @field_validator("family_calendar_ids")
+    @classmethod
+    def _strip_calendar_ids(cls, values: list[str]) -> list[str]:
+        cleaned = [v.strip() for v in values if v and v.strip()]
+        return list(dict.fromkeys(cleaned))
+
+    @field_validator("family_gmail_label")
+    @classmethod
+    def _strip_gmail_label(cls, value: str) -> str:
+        return value.strip()
 
 
 class SlackConfig(BaseModel):
@@ -69,6 +98,7 @@ class SlackConfig(BaseModel):
 
     enabled: bool = True
     allowed_user_ids: list[str] = Field(default_factory=list)
+    users: dict[str, UserRole] = Field(default_factory=dict)
     proactive_channel_id: str = ""
     stream_update_interval_sec: float = Field(default=0.6, ge=0.2, le=10.0)
     max_chunk_chars: int = Field(default=3500, ge=500, le=3900)
@@ -80,6 +110,39 @@ class SlackConfig(BaseModel):
     def _strip_user_ids(cls, values: list[str]) -> list[str]:
         cleaned = [v.strip() for v in values if v and v.strip()]
         return list(dict.fromkeys(cleaned))
+
+    @field_validator("users", mode="before")
+    @classmethod
+    def _normalize_users(cls, value: object) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("slack.users must be a mapping of Slack user ID to role")
+        normalized: dict[str, str] = {}
+        for raw_uid, raw_role in value.items():
+            uid = str(raw_uid).strip()
+            if not uid:
+                continue
+            role = str(raw_role).strip().lower()
+            normalized[uid] = role
+        return normalized
+
+    def effective_users(self) -> dict[str, UserRole]:
+        """Return merged user->role map (legacy allowed_user_ids default to admin)."""
+        merged: dict[str, UserRole] = {uid: UserRole.ADMIN for uid in self.allowed_user_ids}
+        merged.update(self.users)
+        return merged
+
+    def role_for_user(self, user_id: str | None) -> UserRole | None:
+        if not user_id:
+            return None
+        return self.effective_users().get(user_id)
+
+    def admin_user_ids(self) -> list[str]:
+        return [uid for uid, role in self.effective_users().items() if role == UserRole.ADMIN]
+
+    def all_user_ids(self) -> list[str]:
+        return list(self.effective_users().keys())
 
 
 class EmailGatewayConfig(BaseModel):
@@ -107,6 +170,21 @@ class MemoryConfig(BaseModel):
     max_total_bootstrap_chars: int = Field(default=12000, ge=1000, le=100000)
     attachment_ttl_days: int = Field(default=7, ge=1, le=365)
     max_attachment_bytes: int = Field(default=25 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+
+
+class AssistantConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_working_memory_items: int = Field(default=15, ge=3, le=100)
+    suggestion_expiry_days: int = Field(default=14, ge=1, le=365)
+    suggestion_dismiss_cooldown_days: int = Field(default=30, ge=1, le=365)
+    noise_suggestion_threshold: int = Field(default=3, ge=1, le=50)
+    noise_lookback_days: int = Field(default=30, ge=1, le=365)
+    allowlist_approval_threshold: int = Field(default=3, ge=1, le=50)
+    allowlist_lookback_days: int = Field(default=14, ge=1, le=365)
+    max_actions_per_turn: int = Field(default=10, ge=1, le=50)
+    max_dm_suggestion_cards_per_turn: int = Field(default=5, ge=1, le=20)
+    inline_learning_footer: bool = True
 
 
 def url_origin(url: str) -> str:
@@ -209,6 +287,7 @@ class BotConfig(BaseModel):
     slack: SlackConfig = Field(default_factory=SlackConfig)
     email: EmailGatewayConfig = Field(default_factory=EmailGatewayConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    assistant: AssistantConfig = Field(default_factory=AssistantConfig)
     browser: BrowserConfig = Field(default_factory=BrowserConfig)
 
     def resolve_paths(self, base_dir: Path) -> BotConfig:
@@ -239,10 +318,15 @@ class BotConfig(BaseModel):
         )
 
     def require_slack_allowlist(self) -> None:
-        if self.slack.enabled and not self.slack.allowed_user_ids:
+        if self.slack.enabled and not self.slack.effective_users():
             raise ValueError(
-                "slack.allowed_user_ids cannot be empty when Slack mode is enabled. "
-                "Add your Slack member ID (e.g. U0123456789) to config.yaml."
+                "slack.users / slack.allowed_user_ids cannot be empty when Slack mode is enabled. "
+                "Add your Slack member ID (e.g. U0123456789: admin) to config.local.yaml."
+            )
+        if self.slack.enabled and not self.slack.admin_user_ids():
+            raise ValueError(
+                "At least one admin user must be configured under slack.users or "
+                "slack.allowed_user_ids when Slack mode is enabled."
             )
 
 
@@ -275,6 +359,23 @@ class MaintenanceConfig(BaseModel):
     interval_minutes: int = Field(default=360, ge=5, le=10080)
 
 
+class ConsolidationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    cron: str = "0 18 * * *"
+    misfire_grace_minutes: int = Field(default=180, ge=1, le=1440)
+    include_external_digest: bool = True
+    max_digest_items: int = Field(default=20, ge=1, le=100)
+
+    @field_validator("cron")
+    @classmethod
+    def _validate_cron(cls, value: str) -> str:
+        if not croniter.is_valid(value):
+            raise ValueError(f"Invalid cron expression: {value!r}")
+        return value
+
+
 class CronJobConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -298,6 +399,7 @@ class SchedulesConfig(BaseModel):
     quiet_hours: QuietHoursConfig = Field(default_factory=QuietHoursConfig)
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
     maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
+    consolidation: ConsolidationConfig = Field(default_factory=ConsolidationConfig)
     jobs: list[CronJobConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")

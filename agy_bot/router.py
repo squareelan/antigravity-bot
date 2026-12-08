@@ -1,13 +1,17 @@
-"""Declarative EventRouter: deterministic pre-LLM filters, VIP bypass & untrusted framing."""
+"""Declarative EventRouter: deterministic pre-LLM filters, VIP overrides & untrusted framing."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parseaddr
 
 from agy_bot.config import EventsConfig, QuietHoursConfig
+from agy_bot.directives import escape_untrusted_text
 from agy_bot.scheduler import is_in_quiet_hours
+
+FilterOverrideProvider = Callable[[], tuple[set[str], set[str]]]
 
 
 @dataclass(frozen=True)
@@ -37,12 +41,19 @@ class EmailRouteDecision:
 
 
 def _escape_untrusted(value: str) -> str:
-    """Prevent untrusted email text from breaking out of <untrusted_email> delimiters."""
-    return value.replace("</untrusted_email>", "&lt;/untrusted_email&gt;")
+    """Case-insensitively neutralize closing email delimiters and `<ollie_actions>` tags."""
+    return escape_untrusted_text(value, "untrusted_email")
+
+
+def _domain_pattern(sender_addr: str) -> str:
+    addr = sender_addr.strip().lower()
+    if "@" not in addr:
+        return ""
+    return f"@{addr.rsplit('@', 1)[1]}"
 
 
 class EventRouter:
-    """Evaluates pre-LLM filters, quiet hours, VIP overrides, and safe prompt framing."""
+    """Evaluates pre-LLM filters, live overrides, quiet hours, VIP bypass & safe framing."""
 
     def __init__(
         self,
@@ -50,15 +61,34 @@ class EventRouter:
         events_config: EventsConfig,
         quiet_hours: QuietHoursConfig,
         own_email: str = "",
+        filter_override_provider: FilterOverrideProvider | None = None,
     ) -> None:
         self.events_config = events_config
         self.quiet_hours = quiet_hours
         self.own_email = own_email.strip().lower()
+        self._filter_override_provider = filter_override_provider
 
-    def is_vip_sender(self, sender_addr: str) -> bool:
-        addr = sender_addr.strip().lower()
-        if not addr:
-            return False
+    def set_filter_override_provider(self, provider: FilterOverrideProvider | None) -> None:
+        self._filter_override_provider = provider
+
+    def static_vip_senders(self) -> tuple[str, ...]:
+        return tuple(v.strip() for v in self.events_config.email_filters.vip_senders if v.strip())
+
+    def static_ignore_senders(self) -> tuple[str, ...]:
+        return tuple(
+            v.strip() for v in self.events_config.email_filters.ignore_senders if v.strip()
+        )
+
+    def _get_overrides(self) -> tuple[set[str], set[str]]:
+        if self._filter_override_provider is None:
+            return set(), set()
+        muted, vips = self._filter_override_provider()
+        return (
+            {m.strip().lower() for m in muted if m.strip()},
+            {v.strip().lower() for v in vips if v.strip()},
+        )
+
+    def _is_static_vip(self, addr: str) -> bool:
         return any(
             v.strip().lower() in addr
             for v in self.events_config.email_filters.vip_senders
@@ -72,6 +102,26 @@ class EventRouter:
             for ign in self.events_config.email_filters.ignore_senders
             if ign.strip()
         )
+
+    def is_vip_sender(self, sender_addr: str) -> bool:
+        """Consistent VIP check honoring live exact/domain mute & VIP precedence."""
+        _, parsed = parseaddr(sender_addr)
+        addr = (parsed or sender_addr).strip().lower()
+        if not addr:
+            return False
+        dom = _domain_pattern(addr)
+        muted, learned_vips = self._get_overrides()
+
+        # Precedence: exact mute > exact VIP > domain mute > domain VIP or static VIP.
+        if addr in muted:
+            return False
+        if addr in learned_vips:
+            return True
+        if dom and dom in muted:
+            return False
+        if dom and dom in learned_vips:
+            return True
+        return self._is_static_vip(addr)
 
     @staticmethod
     def _is_bulk_or_list(headers: dict[str, str]) -> bool:
@@ -93,18 +143,50 @@ class EventRouter:
             return EmailRouteDecision(should_process=False, reason="route_disabled")
 
         sender_addr = email.sender_address
-        vip = self.is_vip_sender(sender_addr)
+        dom = _domain_pattern(sender_addr)
         filters = self.events_config.email_filters
+        muted, learned_vips = self._get_overrides()
 
+        # 1. Self-sent filter always wins.
         if filters.skip_self_sent and self.own_email and sender_addr == self.own_email:
-            return EmailRouteDecision(should_process=False, reason="self_sent", is_vip=vip)
+            return EmailRouteDecision(
+                should_process=False,
+                reason="self_sent",
+                is_vip=self.is_vip_sender(sender_addr),
+            )
 
+        # 2. Exact learned mute overrides everything (including static/domain VIPs).
+        if sender_addr and sender_addr in muted:
+            return EmailRouteDecision(
+                should_process=False,
+                reason="learned_muted_sender",
+                is_vip=False,
+            )
+
+        # 3. Exact learned VIP overrides domain learned mute, static ignore, and bulk headers.
+        exact_learned_vip = bool(sender_addr and sender_addr in learned_vips)
+
+        # 4. Domain learned mute overrides static `vip_senders` (unless exact learned VIP).
+        if not exact_learned_vip and dom and dom in muted:
+            return EmailRouteDecision(
+                should_process=False,
+                reason="learned_muted_domain",
+                is_vip=False,
+            )
+
+        # 5. Effective VIP status: exact learned VIP > domain learned VIP or static `vip_senders`.
+        vip = exact_learned_vip or (bool(dom) and dom in learned_vips) or self._is_static_vip(
+            sender_addr
+        )
+
+        # 6. Static ignore_senders and bulk/list headers apply to non-VIP senders.
         if not vip:
             if self._is_ignored_sender(sender_addr):
                 return EmailRouteDecision(should_process=False, reason="ignored_sender")
             if filters.skip_bulk_and_lists and self._is_bulk_or_list(email.headers):
                 return EmailRouteDecision(should_process=False, reason="bulk_or_list")
 
+        # 7. VIP-only quiet hours gate.
         if (
             route.respect_quiet_hours
             and is_in_quiet_hours(now, self.quiet_hours)

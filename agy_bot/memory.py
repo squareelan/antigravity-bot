@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import hashlib
 import os
 import re
 import tempfile
+import threading
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from agy_bot.config import MemoryConfig
 from agy_bot.db import Database, MemorySearchHit
+
+MANAGED_MEMORY_START = "<!-- OLLIE_MANAGED_START -->"
+MANAGED_MEMORY_END = "<!-- OLLIE_MANAGED_END -->"
+POLICY_EDITABLE_FILES: frozenset[str] = frozenset({"SOUL.md", "USER.md", "HEARTBEAT.md"})
+_MANAGED_MARKER_RE = re.compile(r"(?i)<!--\s*OLLIE_MANAGED_(?:START|END)\s*-->")
+_MANAGED_BLOCK_RE = re.compile(
+    re.escape(MANAGED_MEMORY_START) + r".*?" + re.escape(MANAGED_MEMORY_END),
+    re.DOTALL,
+)
 
 DEFAULT_SOUL_MD = """# SOUL.md — Antigravity Bot Persona & Rules
 
@@ -120,6 +132,26 @@ def atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sanitize_managed_entry(text: str) -> str:
+    """Strip literal (including nested) managed-block markers until fixed point."""
+    prev = text
+    while True:
+        cleaned = _MANAGED_MARKER_RE.sub("", prev)
+        if cleaned == prev:
+            return cleaned.strip()
+        prev = cleaned
+
+
+def extract_managed_block(content: str) -> str | None:
+    """Return the exact delimited managed block from `MEMORY.md`, or None if absent."""
+    match = _MANAGED_BLOCK_RE.search(content)
+    return match.group(0) if match is not None else None
+
+
 class MemoryStore:
     """Manages editable workspace Markdown memory files and SQLite FTS5 search."""
 
@@ -129,6 +161,8 @@ class MemoryStore:
         self.attachments_dir = self.workspace_dir / ".attachments"
         self.db = db
         self.config = config
+        self._sync_lock = threading.Lock()
+        self._io_lock = asyncio.Lock()
 
     def init_workspace(self) -> list[Path]:
         """Scaffold starter Markdown files safely without overwriting existing edits."""
@@ -162,17 +196,27 @@ class MemoryStore:
         now_local = datetime.now().astimezone()
         stamp = now_local.strftime("%H:%M")
 
-        if path.exists():
-            existing = path.read_text(encoding="utf-8")
-            if existing and not existing.endswith("\n"):
-                existing += "\n"
-            updated = f"{existing}- [{stamp}] {cleaned}\n"
-        else:
-            header_date = (note_date or now_local.date()).isoformat()
-            updated = f"# Daily Notes — {header_date}\n\n- [{stamp}] {cleaned}\n"
+        with self._sync_lock:
+            if path.exists():
+                existing = path.read_text(encoding="utf-8")
+                if existing and not existing.endswith("\n"):
+                    existing += "\n"
+                updated = f"{existing}- [{stamp}] {cleaned}\n"
+            else:
+                header_date = (note_date or now_local.date()).isoformat()
+                updated = f"# Daily Notes — {header_date}\n\n- [{stamp}] {cleaned}\n"
 
-        atomic_write_text(path, updated)
+            atomic_write_text(path, updated)
         return path
+
+    async def append_daily_note_async(
+        self, entry: str, *, note_date: date | None = None
+    ) -> Path:
+        """Async-serialized wrapper around `append_daily_note` + FTS5 index sync."""
+        async with self._io_lock:
+            path = self.append_daily_note(entry, note_date=note_date)
+            await self.sync_index()
+            return path
 
     def read_editable_file(self, filename: str) -> tuple[str, int]:
         """Read a top-level editable workspace file, returning (content, mtime_ns)."""
@@ -196,16 +240,138 @@ class MemoryStore:
         allowed = {"SOUL.md", "USER.md", "MEMORY.md", "HEARTBEAT.md"}
         if filename not in allowed:
             raise ValueError(f"Unsupported editable workspace file: {filename!r}")
-        path = self.workspace_dir / filename
-        current_mtime = path.stat().st_mtime_ns if path.exists() else 0
-        if expected_mtime_ns is not None and current_mtime != expected_mtime_ns:
-            raise FileExistsError(
-                f"{filename} changed on disk while editing "
-                f"(expected mtime_ns={expected_mtime_ns}, actual={current_mtime})"
+        async with self._io_lock:
+            path = self.workspace_dir / filename
+            current_mtime = path.stat().st_mtime_ns if path.exists() else 0
+            if expected_mtime_ns is not None and current_mtime != expected_mtime_ns:
+                raise FileExistsError(
+                    f"{filename} changed on disk while editing "
+                    f"(expected mtime_ns={expected_mtime_ns}, actual={current_mtime})"
+                )
+            with self._sync_lock:
+                atomic_write_text(path, content)
+            await self.sync_index()
+            return path.stat().st_mtime_ns
+
+    def get_managed_memory_block_sha256(self) -> str:
+        """Return SHA-256 of the current managed block in MEMORY.md, or '' if absent."""
+        path = self.workspace_dir / "MEMORY.md"
+        if not path.exists():
+            return ""
+        block = extract_managed_block(path.read_text(encoding="utf-8", errors="replace"))
+        return sha256_text(block) if block is not None else ""
+
+    async def sync_managed_memory_section(
+        self,
+        rendered_body: str,
+        *,
+        expected_prev_sha256: str = "",
+    ) -> str:
+        """Losslessly update the managed block inside `MEMORY.md` and re-index FTS5.
+
+        Preserves all user-authored text outside the markers; if the admin manually edited text
+        inside the managed markers on disk/modal, preserves those lines above the marker before
+        writing the freshly rendered block. Returns SHA-256 of the written managed block (or '').
+        """
+        async with self._io_lock:
+            path = self.workspace_dir / "MEMORY.md"
+            existing = (
+                path.read_text(encoding="utf-8", errors="replace")
+                if path.exists()
+                else DEFAULT_MEMORY_MD
             )
-        atomic_write_text(path, content)
-        await self.sync_index()
-        return path.stat().st_mtime_ns
+            match = _MANAGED_BLOCK_RE.search(existing)
+            preserved_section = ""
+
+            if match is not None:
+                prev_block = match.group(0)
+                if expected_prev_sha256 and sha256_text(prev_block) != expected_prev_sha256:
+                    inner = (
+                        prev_block[len(MANAGED_MEMORY_START) : -len(MANAGED_MEMORY_END)].strip()
+                    )
+                    if inner:
+                        preserved_section = f"\n\n## Manual Notes (Preserved)\n{inner}"
+                before = existing[: match.start()].rstrip()
+                after = existing[match.end() :].strip()
+                base = before + preserved_section
+                if after:
+                    base = f"{base}\n\n{after}" if base else after
+            else:
+                base = existing.rstrip()
+
+            clean_body = sanitize_managed_entry(rendered_body)
+            if clean_body:
+                new_block = f"{MANAGED_MEMORY_START}\n{clean_body}\n{MANAGED_MEMORY_END}"
+                updated = f"{base}\n\n{new_block}\n" if base else f"{new_block}\n"
+                new_sha = sha256_text(new_block)
+            else:
+                updated = f"{base}\n" if base else DEFAULT_MEMORY_MD
+                new_sha = ""
+
+            with self._sync_lock:
+                atomic_write_text(path, updated)
+            await self.sync_index()
+            return new_sha
+
+    async def apply_policy_file_patch(
+        self,
+        filename: str,
+        *,
+        mode: str,
+        text: str = "",
+        old_text: str = "",
+        new_text: str = "",
+    ) -> tuple[str, str, str]:
+        """Deterministically patch `SOUL.md`, `USER.md`, or `HEARTBEAT.md` (Tier 3 only)."""
+        if filename not in POLICY_EDITABLE_FILES:
+            raise ValueError(f"Policy file edits are restricted to {sorted(POLICY_EDITABLE_FILES)}")
+        async with self._io_lock:
+            path = self.workspace_dir / filename
+            before = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+            if mode == "append_rule":
+                cleaned = text.strip()
+                if not cleaned:
+                    raise ValueError("append_rule requires non-empty text")
+                bullet = cleaned if cleaned.startswith("- ") else f"- {cleaned}"
+                prefix = before if (not before or before.endswith("\n")) else f"{before}\n"
+                after = f"{prefix}{bullet}\n"
+            elif mode == "replace_text":
+                if not old_text:
+                    raise ValueError("replace_text requires non-empty old_text")
+                count = before.count(old_text)
+                if count != 1:
+                    raise ValueError(
+                        f"replace_text requires exact single match in {filename} (found {count})"
+                    )
+                after = before.replace(old_text, new_text, 1)
+            else:
+                raise ValueError(f"Unsupported policy patch mode: {mode!r}")
+
+            with self._sync_lock:
+                atomic_write_text(path, after)
+            await self.sync_index()
+            return before, after, sha256_text(after)
+
+    async def restore_policy_file(
+        self,
+        filename: str,
+        *,
+        expected_sha256: str,
+        before_text: str,
+    ) -> None:
+        """Restore a policy file only if its current content still matches `expected_sha256`."""
+        if filename not in POLICY_EDITABLE_FILES:
+            raise ValueError(f"Unsupported policy file: {filename!r}")
+        async with self._io_lock:
+            path = self.workspace_dir / filename
+            current = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+            if sha256_text(current) != expected_sha256:
+                raise FileExistsError(
+                    f"{filename} was modified after the automated change; refusing to overwrite."
+                )
+            with self._sync_lock:
+                atomic_write_text(path, before_text)
+            await self.sync_index()
 
     def _discover_markdown_files(self) -> dict[str, Path]:
         discovered: dict[str, Path] = {}
@@ -269,42 +435,81 @@ class MemoryStore:
         query: str = "",
         *,
         today: date | None = None,
+        assistant_snapshot: str = "",
+        runtime_protocol: str = "",
+        is_private_admin_surface: bool = True,
     ) -> str:
-        """Assemble bounded Markdown memory + FTS5 recall context for a new session."""
+        """Assemble priority-clamped Markdown memory + priorities + FTS5 recall context."""
+        if not is_private_admin_surface:
+            return ""
+
         ref_date = today or datetime.now(UTC).astimezone().date()
         yesterday = ref_date - timedelta(days=1)
-
-        ordered_files = [
-            "SOUL.md",
-            "USER.md",
-            "MEMORY.md",
-            f"memory/{ref_date.isoformat()}.md",
-            f"memory/{yesterday.isoformat()}.md",
-        ]
 
         sections: list[str] = []
         included_paths: set[str] = set()
         remaining = self.config.max_total_bootstrap_chars
 
-        for rel in ordered_files:
-            if remaining <= 0:
-                break
+        def _append_file(rel: str, section_cap: int, *, reserve: int = 0) -> None:
+            nonlocal remaining
+            avail = remaining - reserve
+            if avail <= 0:
+                return
             full = self.workspace_dir / rel
             if not full.exists():
-                continue
+                return
             raw = full.read_text(encoding="utf-8", errors="replace").strip()
             if not raw:
-                continue
-            per_file_cap = min(self.config.max_chars_per_file, remaining)
+                return
+            cap = min(section_cap, self.config.max_chars_per_file, avail)
             header = f"### {rel}\n"
-            body_cap = max(0, per_file_cap - len(header))
+            body_cap = max(0, cap - len(header))
             if body_cap < 32:
-                break
+                return
             clipped = _truncate_text(raw, body_cap)
             section = f"{header}{clipped}"
             sections.append(section)
             included_paths.add(rel)
             remaining -= len(section) + 2
+
+        def _append_inline(block: str, section_cap: int, *, reserve: int = 0) -> None:
+            nonlocal remaining
+            cleaned = block.strip()
+            avail = remaining - reserve
+            if not cleaned or avail < 48:
+                return
+            cap = min(section_cap, avail)
+            clipped = _truncate_text(cleaned, cap)
+            sections.append(clipped)
+            remaining -= len(clipped) + 2
+
+        snap_clean = assistant_snapshot.strip()
+        snap_reserve = 0
+        if snap_clean:
+            total_budget = self.config.max_total_bootstrap_chars
+            snap_reserve = min(
+                len(snap_clean) + 2,
+                2400,
+                max(280, int(total_budget * 0.4)),
+            )
+
+        # Priority 1: Core persona & safety rules (SOUL.md, USER.md) + runtime protocol,
+        # always reserving room so P0/P1 priorities cannot be starved under tight budgets.
+        _append_file("SOUL.md", 2000, reserve=snap_reserve)
+        _append_file("USER.md", 1500, reserve=snap_reserve)
+        if runtime_protocol:
+            _append_inline(runtime_protocol, 950, reserve=snap_reserve)
+
+        # Priority 2: Active P0/P1/P2 priorities & short-term working memory.
+        if snap_clean:
+            _append_inline(snap_clean, 2400)
+
+        # Priority 3: Curated long-term memory (manual + managed mirror).
+        _append_file("MEMORY.md", 3000)
+
+        # Priority 4: Recent daily notes + FTS5 recall hits (trim first under tight budgets).
+        _append_file(f"memory/{ref_date.isoformat()}.md", self.config.max_chars_per_file)
+        _append_file(f"memory/{yesterday.isoformat()}.md", self.config.max_chars_per_file)
 
         if query.strip() and remaining > 120:
             hits = await self.search(query, limit=5)

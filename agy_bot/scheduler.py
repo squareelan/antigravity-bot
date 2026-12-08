@@ -134,6 +134,42 @@ class ScheduledEventGateway:
             self._in_flight.discard("heartbeat")
         return published
 
+    async def trigger_consolidation_now(self, *, manual: bool = True) -> bool:
+        """Emit an immediate daily consolidation event (manual or scheduled)."""
+        if self._sink is None:
+            return False
+        if "consolidation" in self._in_flight:
+            logger.info("Skipping consolidation trigger: previous consolidation still in flight")
+            return False
+
+        now = self._now()
+        slot_id = f"manual:{uuid.uuid4().hex[:8]}" if manual else now.isoformat()
+        run_id = await self.db.try_start_job_run("consolidation", slot_id)
+        if run_id is None:
+            return False
+
+        self._in_flight.add("consolidation")
+        event = BotEvent(
+            event_id=f"consolidation:{slot_id}",
+            kind=EventKind.SCHEDULE_CONSOLIDATION,
+            source=self.name,
+            occurred_at=now.astimezone(UTC),
+            priority=EventPriority.SCHEDULED,
+            context_key=f"job:consolidation:{run_id}",
+            payload={
+                "job_id": "consolidation",
+                "run_id": run_id,
+                "scheduled_for": slot_id,
+                "manual": manual,
+            },
+            is_unattended=True,
+        )
+        self._last_event_at = datetime.now(UTC).isoformat()
+        published = await self._sink.publish(event)
+        if not published:
+            self._in_flight.discard("consolidation")
+        return published
+
     async def tick_once(self) -> list[str]:
         """Evaluate maintenance, heartbeat, and cron jobs once at current local time."""
         if self._sink is None:
@@ -232,6 +268,37 @@ class ScheduledEventGateway:
                 emitted.append(job.id)
             else:
                 self._in_flight.discard(job.id)
+
+        # 5. Daily adaptive consolidation job (provenance-isolated two-pass learner).
+        cons = self.config.consolidation
+        if cons.enabled and "consolidation" not in self._in_flight:
+            prev_cons: datetime = croniter(cons.cron, now).get_prev(datetime)
+            lag_min = (now - prev_cons).total_seconds() / 60.0
+            if 0 <= lag_min <= cons.misfire_grace_minutes:
+                slot_key = prev_cons.isoformat()
+                run_id = await self.db.try_start_job_run("consolidation", slot_key)
+                if run_id is not None:
+                    self._in_flight.add("consolidation")
+                    cons_ev = BotEvent(
+                        event_id=f"consolidation:{slot_key}",
+                        kind=EventKind.SCHEDULE_CONSOLIDATION,
+                        source=self.name,
+                        occurred_at=now.astimezone(UTC),
+                        priority=EventPriority.SCHEDULED,
+                        context_key=f"job:consolidation:{run_id}",
+                        payload={
+                            "job_id": "consolidation",
+                            "run_id": run_id,
+                            "scheduled_for": slot_key,
+                            "manual": False,
+                        },
+                        is_unattended=True,
+                    )
+                    self._last_event_at = datetime.now(UTC).isoformat()
+                    if await self._sink.publish(cons_ev):
+                        emitted.append("consolidation")
+                    else:
+                        self._in_flight.discard("consolidation")
 
         return emitted
 

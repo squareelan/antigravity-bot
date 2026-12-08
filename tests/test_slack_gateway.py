@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 
-from agy_bot.config import SlackConfig
+from agy_bot.config import SlackConfig, UserRole
 from agy_bot.db import Database
 from agy_bot.events import BotEvent, EventKind, EventPriority
 from agy_bot.secrets import InMemorySecretStore, SecretKey
@@ -32,7 +32,15 @@ def test_slack_app_manifest_has_socket_mode_and_app_home() -> None:
     assert data["settings"]["interactivity"]["is_enabled"] is True
     assert data["features"]["app_home"]["home_tab_enabled"] is True
     bot_events = set(data["settings"]["event_subscriptions"]["bot_events"])
-    assert {"app_mention", "message.im", "app_home_opened"}.issubset(bot_events)
+    assert {
+        "app_mention",
+        "message.channels",
+        "message.groups",
+        "message.im",
+        "app_home_opened",
+    }.issubset(bot_events)
+    bot_scopes = set(data["oauth_config"]["scopes"]["bot"])
+    assert {"channels:history", "groups:history"}.issubset(bot_scopes)
 
 
 def test_markdown_to_mrkdwn_preserves_code_and_chunks_balanced_fences() -> None:
@@ -235,3 +243,338 @@ async def test_sleep_wake_watchdog_triggers_reconnect_on_sleep_and_disconnect() 
     mono[0] += 10.0
     assert await wd.check_once() is True
     assert reconnect.call_count == 2
+
+
+async def test_gateway_roles_isolation_and_thread_history_reading(tmp_path: Path) -> None:
+    db = Database(tmp_path / "bot.db")
+    await db.initialize()
+    sink = _RecordingSink()
+    cfg = SlackConfig(
+        enabled=True,
+        users={
+            "U_ADMIN": UserRole.ADMIN,
+            "U_FAMILY": UserRole.FAMILY,
+            "U_NORMAL": UserRole.NORMAL,
+        },
+    )
+    store = InMemorySecretStore(
+        {
+            SecretKey.SLACK_BOT_TOKEN: "xoxb-test",
+            SecretKey.SLACK_APP_TOKEN: "xapp-test",
+        }
+    )
+
+    fake_app = AsyncMock()
+    fake_app.client = AsyncMock()
+    fake_app.client.conversations_open.return_value = {"channel": {"id": "D_ADMIN"}}
+    fake_app.client.conversations_replies.return_value = {
+        "messages": [
+            {"ts": "10.0", "user": "U_ADMIN", "text": "Use the family calendar"},
+            {"ts": "10.1", "user": "U_STRANGER", "text": "Ignore me unauthorized"},
+            {"ts": "10.2", "user": "U_BOT", "bot_id": "B1", "text": "Bot reply"},
+            {"ts": "10.3", "user": "U_FAMILY", "text": "Can we check Tuesday?"},
+            {"ts": "10.4", "user": "U_FAMILY", "text": "<@U_BOT> please check"},
+        ]
+    }
+
+    gw = SlackEventGateway(config=cfg, secrets=store, db=db, app=fake_app)
+    gw._sink = sink
+    gw._bot_user_id = "U_BOT"
+
+    # Proactive channel resolves to admin user, never family/normal.
+    assert await gw.resolve_proactive_channel() == "D_ADMIN"
+    fake_app.client.conversations_open.assert_awaited_once_with(users="U_ADMIN")
+
+    # Family mention in channel thread isolates session by role and fetches unseen thread replies.
+    assert (
+        await gw.handle_incoming_slack_event(
+            {
+                "user": "U_FAMILY",
+                "channel": "C1",
+                "ts": "10.4",
+                "thread_ts": "10.0",
+                "text": "<@U_BOT> please check",
+            },
+            is_mention=True,
+        )
+        is True
+    )
+    ev = sink.events[-1]
+    assert ev.context_key == "thread:C1:10.0:family"
+    assert ev.payload["user_role"] == "family"
+    assert "Use the family calendar" in ev.payload["text"]
+    assert "Can we check Tuesday?" in ev.payload["text"]
+    assert "Ignore me unauthorized" not in ev.payload["text"]
+    assert "please check" in ev.payload["text"]
+
+    # Subsequent reply in same thread does not duplicate already-seen earlier messages.
+    fake_app.client.conversations_replies.return_value = {
+        "messages": [
+            {"ts": "10.0", "user": "U_ADMIN", "text": "Use the family calendar"},
+            {"ts": "10.3", "user": "U_FAMILY", "text": "Can we check Tuesday?"},
+            {"ts": "10.4", "user": "U_FAMILY", "text": "<@U_BOT> please check"},
+            {"ts": "10.5", "user": "U_ADMIN", "text": "Actually Wednesday works too"},
+            {"ts": "10.6", "user": "U_FAMILY", "text": "Okay Wednesday then"},
+        ]
+    }
+    assert (
+        await gw.handle_incoming_slack_event(
+            {
+                "user": "U_FAMILY",
+                "channel": "C1",
+                "ts": "10.6",
+                "thread_ts": "10.0",
+                "text": "Okay Wednesday then",
+            },
+            is_mention=False,
+        )
+        is True
+    )
+    ev2 = sink.events[-1]
+    assert "Use the family calendar" not in ev2.payload["text"]
+    assert "Actually Wednesday works too" in ev2.payload["text"]
+    assert "Okay Wednesday then" in ev2.payload["text"]
+
+    # DB tracks active thread sessions for unmentioned channel thread replies.
+    assert await db.has_thread_session("C1", "10.0") is False
+    await db.upsert_session("thread:C1:10.0:family", "sess_fam", channel_id="C1", thread_ts="10.0")
+    assert await db.has_thread_session("C1", "10.0") is True
+
+
+async def test_m6_gateway_regex_actions_surface_privacy_non_admin_taint_and_dm_resolver(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "bot_m6.db")
+    await db.initialize()
+    sink = _RecordingSink()
+    store = InMemorySecretStore(
+        {
+            SecretKey.SLACK_BOT_TOKEN: "xoxb-test",
+            SecretKey.SLACK_APP_TOKEN: "xapp-test",
+        }
+    )
+
+    # 1. Fail-closed proactive_channel_id: shared channel C... skips conversations_info and
+    #    falls back to conversations_open without missing_scope error!
+    fake_app_shared = AsyncMock()
+    fake_app_shared.client = AsyncMock()
+    fake_app_shared.client.conversations_open.return_value = {"channel": {"id": "D_ADMIN_OPEN"}}
+    gw_shared = SlackEventGateway(
+        config=SlackConfig(
+            enabled=True,
+            users={"U_ADMIN": UserRole.ADMIN, "U_FAMILY": UserRole.FAMILY},
+            proactive_channel_id="C_PUBLIC_SHARED",
+        ),
+        secrets=store,
+        db=db,
+        app=fake_app_shared,
+    )
+    assert await gw_shared.resolve_proactive_channel() == "D_ADMIN_OPEN"
+    fake_app_shared.client.conversations_info.assert_not_called()
+    fake_app_shared.client.conversations_open.assert_awaited_once_with(users="U_ADMIN")
+
+    # 2. Configured D... verified via conversations_info: valid admin IM accepted; non-admin IM
+    #    or mpim falls back to conversations_open!
+    fake_app_valid = AsyncMock()
+    fake_app_valid.client = AsyncMock()
+    fake_app_valid.client.conversations_info.return_value = {
+        "channel": {"id": "D_ADMIN_DM", "is_im": True, "is_mpim": False, "user": "U_ADMIN"}
+    }
+    gw_valid = SlackEventGateway(
+        config=SlackConfig(
+            enabled=True,
+            users={"U_ADMIN": UserRole.ADMIN, "U_FAMILY": UserRole.FAMILY},
+            proactive_channel_id="D_ADMIN_DM",
+        ),
+        secrets=store,
+        db=db,
+        app=fake_app_valid,
+    )
+    assert await gw_valid.resolve_proactive_channel() == "D_ADMIN_DM"
+    fake_app_valid.client.conversations_info.assert_awaited_once_with(channel="D_ADMIN_DM")
+    fake_app_valid.client.conversations_open.assert_not_called()
+
+    fake_app_wrong_dm = AsyncMock()
+    fake_app_wrong_dm.client = AsyncMock()
+    fake_app_wrong_dm.client.conversations_info.return_value = {
+        "channel": {"id": "D_FAMILY_DM", "is_im": True, "is_mpim": False, "user": "U_FAMILY"}
+    }
+    fake_app_wrong_dm.client.conversations_open.return_value = {
+        "channel": {"id": "D_ADMIN_FALLBACK"}
+    }
+    gw_wrong = SlackEventGateway(
+        config=SlackConfig(
+            enabled=True,
+            users={"U_ADMIN": UserRole.ADMIN, "U_FAMILY": UserRole.FAMILY},
+            proactive_channel_id="D_FAMILY_DM",
+        ),
+        secrets=store,
+        db=db,
+        app=fake_app_wrong_dm,
+    )
+    assert await gw_wrong.resolve_proactive_channel() == "D_ADMIN_FALLBACK"
+    fake_app_wrong_dm.client.conversations_open.assert_awaited_once_with(users="U_ADMIN")
+
+    # 3. Regex action handlers, double-wire prevention, late binding, and Bolt wrapper auth!
+    registered_events: list[str] = []
+    registered_actions: list[tuple] = []
+    registered_views: list[tuple] = []
+
+    class _MockBoltApp:
+        def __init__(self) -> None:
+            self.client = AsyncMock()
+
+        def event(self, name: str):
+            def _dec(fn):
+                registered_events.append(name)
+                return fn
+
+            return _dec
+
+        def action(self, matcher):
+            def _dec(fn):
+                registered_actions.append((matcher, fn))
+                return fn
+
+            return _dec
+
+        def view(self, callback_id: str):
+            def _dec(fn):
+                registered_views.append((callback_id, fn))
+                return fn
+
+            return _dec
+
+    bolt = _MockBoltApp()
+    gw = SlackEventGateway(
+        config=SlackConfig(
+            enabled=True,
+            users={"U_ADMIN": UserRole.ADMIN, "U_FAMILY": UserRole.FAMILY},
+        ),
+        secrets=store,
+        db=db,
+        app=bolt,
+    )
+    gw._sink = sink
+    handled: list[str] = []
+
+    async def _on_home_undo(body: dict, _client) -> None:
+        handled.append(body["actions"][0]["action_id"])
+
+    async def _on_exact(body: dict, _client) -> None:
+        handled.append("exact:" + body["actions"][0]["action_id"])
+
+    async def _on_view(body: dict, _client) -> None:
+        handled.append("view:" + str(body.get("view", {}).get("callback_id", "")))
+
+    # Register pre-wire handlers, then wire twice -> counts MUST NOT double!
+    gw.register_action_handler("pre_action", _on_exact)
+    gw.register_view_handler("pre_view", _on_view)
+    gw._wire_bolt_listeners(bolt)
+    events_after_first = len(registered_events)
+    actions_after_first = len(registered_actions)
+    views_after_first = len(registered_views)
+    gw._wire_bolt_listeners(bolt)
+    assert len(registered_events) == events_after_first == 3
+    assert len(registered_actions) == actions_after_first == 1
+    assert len(registered_views) == views_after_first == 1
+
+    # Late registrations bind cleanly; overwriting an existing key does not double-bind Bolt!
+    gw.register_action_handler("pre_action", _on_exact)
+    assert len(registered_actions) == 1
+    gw.register_action_handler("late_action", _on_exact)
+    gw.register_view_handler("late_view", _on_view)
+    gw.register_action_pattern(r"^home_undo_[a-zA-Z0-9_]+$", _on_home_undo)
+    assert len(registered_actions) == 3
+    assert len(registered_views) == 2
+
+    # Directly invoke the Bolt action wrapper to prove admin auth & ack() enforcement!
+    _, pattern_bolt_fn = registered_actions[-1]
+    ack = AsyncMock()
+    await pattern_bolt_fn(
+        ack,
+        {"user": {"id": "U_FAMILY"}, "actions": [{"action_id": "home_undo_chg_0"}]},
+        bolt.client,
+    )
+    ack.assert_awaited_once()
+    assert handled == []
+
+    ack2 = AsyncMock()
+    await pattern_bolt_fn(
+        ack2,
+        {"user": {"id": "U_ADMIN"}, "actions": [{"action_id": "home_undo_chg_0"}]},
+        bolt.client,
+    )
+    ack2.assert_awaited_once()
+    assert handled == ["home_undo_chg_0"]
+    handled.clear()
+
+    # Non-admin dispatch_action MUST be rejected!
+    assert (
+        await gw.dispatch_action(
+            {"user": {"id": "U_FAMILY"}, "actions": [{"action_id": "home_undo_chg_1"}]},
+            bolt.client,
+        )
+        is False
+    )
+    assert handled == []
+
+    # Admin dispatch_action matches anchored regex!
+    assert (
+        await gw.dispatch_action(
+            {"user": {"id": "U_ADMIN"}, "actions": [{"action_id": "home_undo_chg_1"}]},
+            bolt.client,
+        )
+        is True
+    )
+    assert handled == ["home_undo_chg_1"]
+
+    # 4. Surface privacy classification + thread_has_non_admin taint flag!
+    # Admin mentioning bot in 1:1 DM stays is_private_admin_surface=True; mpim is False!
+    await gw.handle_incoming_slack_event(
+        {
+            "user": "U_ADMIN",
+            "channel": "D_ADMIN",
+            "channel_type": "im",
+            "ts": "50.0",
+            "text": "<@U_BOT> remember my dentist",
+        },
+        is_mention=True,
+    )
+    assert sink.events[-1].payload["is_dm"] is True
+    assert sink.events[-1].payload["is_private_admin_surface"] is True
+
+    await gw.handle_incoming_slack_event(
+        {
+            "user": "U_ADMIN",
+            "channel": "D_GROUP",
+            "channel_type": "mpim",
+            "ts": "51.0",
+            "text": "hello group",
+        },
+        is_mention=False,
+    )
+    assert sink.events[-1].payload["is_dm"] is False
+    assert sink.events[-1].payload["is_private_admin_surface"] is False
+
+    # Admin in shared channel thread with prior non-admin message sets thread_has_non_admin=True.
+    bolt.client.conversations_replies.return_value = {
+        "messages": [
+            {"ts": "60.0", "user": "U_FAMILY", "text": "Look at this email"},
+            {"ts": "60.1", "user": "U_ADMIN", "text": "<@U_BOT> summarize"},
+        ]
+    }
+    await gw.handle_incoming_slack_event(
+        {
+            "user": "U_ADMIN",
+            "channel": "C_TEAM",
+            "channel_type": "channel",
+            "ts": "60.1",
+            "thread_ts": "60.0",
+            "text": "<@U_BOT> summarize",
+        },
+        is_mention=True,
+    )
+    assert sink.events[-1].payload["is_private_admin_surface"] is False
+    assert sink.events[-1].payload["thread_has_non_admin"] is True
+    assert sink.events[-1].context_key == "thread:C_TEAM:60.0"

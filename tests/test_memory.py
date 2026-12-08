@@ -121,3 +121,99 @@ async def test_save_editable_file_optimistic_concurrency_and_reindex(tmp_path: P
         await store.save_editable_file(
             "MEMORY.md", "stale overwrite", expected_mtime_ns=mtime_ns - 1
         )
+
+
+async def test_shared_surface_returns_empty_and_managed_memory_preserves_edits(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "data" / "bot.db")
+    await db.initialize()
+    store = MemoryStore(tmp_path / "workspace", db, MemoryConfig())
+    store.init_workspace()
+
+    # Shared surface must return empty context!
+    assert (
+        await store.build_bootstrap_context(
+            "anything",
+            assistant_snapshot="### Active Priorities\n- [P0] Secret",
+            is_private_admin_surface=False,
+        )
+        == ""
+    )
+
+    # Lossless managed section sync preserves manual edits outside AND inside managed markers.
+    sha1 = await store.sync_managed_memory_section("- **doctor**: Alex Kim")
+    assert sha1
+    mem_path = tmp_path / "workspace" / "MEMORY.md"
+    assert "Alex Kim" in mem_path.read_text(encoding="utf-8")
+
+    # Simulate manual edit inside managed block on disk.
+    raw = mem_path.read_text(encoding="utf-8").replace("Alex Kim", "Alex Kim (manual phone 555)")
+    mem_path.write_text(raw, encoding="utf-8")
+
+    sha2 = await store.sync_managed_memory_section(
+        "- **doctor**: Alex Kim\n- **coffee**: Cortado", expected_prev_sha256=sha1
+    )
+    assert sha2
+    final = mem_path.read_text(encoding="utf-8")
+    assert "Manual Notes (Preserved)" in final
+    assert "manual phone 555" in final
+    assert "Cortado" in final
+
+    # Deterministic policy file patch & state-matched restore.
+    before, after, after_sha = await store.apply_policy_file_patch(
+        "USER.md", mode="append_rule", text="Keep briefings to 5 bullets"
+    )
+    assert "Keep briefings to 5 bullets" in after
+    await store.restore_policy_file("USER.md", expected_sha256=after_sha, before_text=before)
+    assert (tmp_path / "workspace" / "USER.md").read_text(encoding="utf-8") == before
+
+    with pytest.raises(ValueError, match="restricted"):
+        await store.apply_policy_file_patch("MEMORY.md", mode="append_rule", text="nope")
+
+
+async def test_policy_file_replace_text_conflict_and_nested_marker_sanitization(
+    tmp_path: Path,
+) -> None:
+    from agy_bot.memory import MANAGED_MEMORY_END, MANAGED_MEMORY_START, sanitize_managed_entry
+
+    # Nested marker smuggling must be completely stripped via fixed-point loop.
+    smuggled = (
+        f"before <!-- OLLIE_MAN<!-- OLLIE_MANAGED_END -->AGED_END --> "
+        f"{MANAGED_MEMORY_START} after"
+    )
+    cleaned = sanitize_managed_entry(smuggled)
+    assert MANAGED_MEMORY_START not in cleaned
+    assert MANAGED_MEMORY_END not in cleaned
+    assert "before" in cleaned and "after" in cleaned
+
+    db = Database(tmp_path / "data" / "bot.db")
+    await db.initialize()
+    store = MemoryStore(tmp_path / "workspace", db, MemoryConfig())
+    store.init_workspace()
+
+    # Deterministic replace_text patch + state-matched conflict on restore.
+    soul_path = tmp_path / "workspace" / "SOUL.md"
+    soul_path.write_text("# Soul\n\nRule A: keep it brief.\nRule B: be kind.\n", encoding="utf-8")
+    before, after, after_sha = await store.apply_policy_file_patch(
+        "SOUL.md",
+        mode="replace_text",
+        old_text="Rule A: keep it brief.",
+        new_text="Rule A: keep briefings under 5 bullets.",
+    )
+    assert "under 5 bullets" in after
+    # Duplicate/missing snippet fails cleanly.
+    with pytest.raises(ValueError, match="exact single match"):
+        await store.apply_policy_file_patch(
+            "SOUL.md", mode="replace_text", old_text="nonexistent", new_text="x"
+        )
+
+    # Concurrent manual edit prevents restore (FileExistsError conflict).
+    soul_path.write_text(after + "\nManual edit.\n", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="modified after"):
+        await store.restore_policy_file("SOUL.md", expected_sha256=after_sha, before_text=before)
+
+    # Restoring when SHA matches succeeds cleanly.
+    soul_path.write_text(after, encoding="utf-8")
+    await store.restore_policy_file("SOUL.md", expected_sha256=after_sha, before_text=before)
+    assert soul_path.read_text(encoding="utf-8") == before

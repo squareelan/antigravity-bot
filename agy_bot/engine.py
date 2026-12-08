@@ -13,8 +13,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agy_bot.config import AgyConfig
-from agy_bot.permissions import PermissionDecision, PermissionOutcome, PermissionRequest
+from agy_bot.config import AgyConfig, UserRole
+from agy_bot.permissions import (
+    PermissionDecision,
+    PermissionOutcome,
+    PermissionRequest,
+    is_external_untrusted_read_request,
+)
 
 logger = logging.getLogger("agy_bot.engine")
 
@@ -83,6 +88,7 @@ class TurnResult:
     usage: dict[str, Any] = field(default_factory=dict)
     context_used: int | None = None
     context_size: int | None = None
+    read_untrusted: bool = False
 
 
 UpdateCallback = Callable[[AcpUpdate], Awaitable[None]]
@@ -137,7 +143,13 @@ class AgyAcpEngine:
         self._turn_usage: dict[str, tuple[int | None, int | None]] = {}
         self._turn_activity: dict[str, asyncio.Event] = {}
         self._turn_had_tool_call: dict[str, bool] = {}
+        self._turn_read_untrusted: dict[str, bool] = {}
         self._unattended_sessions: set[str] = set()
+        self._tainted_sessions: set[str] = set()
+        self._deny_all_tools_sessions: set[str] = set()
+        self._session_private_admin: dict[str, bool] = {}
+        self._session_allow_drafts: dict[str, bool] = {}
+        self._session_roles: dict[str, UserRole] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._permission_tasks: dict[str, set[asyncio.Task[None]]] = {}
 
@@ -320,6 +332,11 @@ class AgyAcpEngine:
         *,
         on_update: UpdateCallback | None = None,
         is_unattended: bool = False,
+        user_role: UserRole = UserRole.ADMIN,
+        is_tainted: bool = False,
+        is_private_admin_surface: bool = True,
+        deny_all_tools: bool = False,
+        allow_drafts: bool = True,
         timeout_seconds: float | None = None,
     ) -> TurnResult:
         """Send a prompt on `session_id`, serializing concurrent turns on the same session."""
@@ -339,10 +356,18 @@ class AgyAcpEngine:
             self._turn_usage[session_id] = (None, None)
             self._turn_activity[session_id] = activity
             self._turn_had_tool_call[session_id] = False
+            self._turn_read_untrusted[session_id] = False
             if on_update is not None:
                 self._update_callbacks[session_id] = on_update
             if is_unattended:
                 self._unattended_sessions.add(session_id)
+            if is_tainted:
+                self._tainted_sessions.add(session_id)
+            if deny_all_tools:
+                self._deny_all_tools_sessions.add(session_id)
+            self._session_private_admin[session_id] = is_private_admin_surface
+            self._session_allow_drafts[session_id] = allow_drafts
+            self._session_roles[session_id] = user_role
 
             try:
                 req_task = asyncio.create_task(
@@ -367,6 +392,7 @@ class AgyAcpEngine:
                     usage=result.get("usage") or {},
                     context_used=used,
                     context_size=size,
+                    read_untrusted=self._turn_read_untrusted.get(session_id, False),
                 )
             except EngineCrashedError as exc:
                 raise EngineCrashedError(
@@ -379,7 +405,13 @@ class AgyAcpEngine:
                 self._turn_usage.pop(session_id, None)
                 self._turn_activity.pop(session_id, None)
                 self._turn_had_tool_call.pop(session_id, None)
+                self._turn_read_untrusted.pop(session_id, None)
                 self._unattended_sessions.discard(session_id)
+                self._tainted_sessions.discard(session_id)
+                self._deny_all_tools_sessions.discard(session_id)
+                self._session_private_admin.pop(session_id, None)
+                self._session_allow_drafts.pop(session_id, None)
+                self._session_roles.pop(session_id, None)
 
     async def _await_with_idle_timeout(
         self,
@@ -543,6 +575,18 @@ class AgyAcpEngine:
                 self._active_turns[sid].append(update.text)
             if update.kind in ("tool_call", "tool_call_update") and sid in self._turn_had_tool_call:
                 self._turn_had_tool_call[sid] = True
+                if sid in self._turn_read_untrusted and update.tool_status.lower() not in (
+                    "pending",
+                    "rejected",
+                    "denied",
+                    "cancelled",
+                ):
+                    probe_req = PermissionRequest.from_acp_params(
+                        "update",
+                        {"sessionId": sid, "toolCall": update.raw},
+                    )
+                    if is_external_untrusted_read_request(probe_req):
+                        self._turn_read_untrusted[sid] = True
             if update.kind == "usage_update" and sid in self._turn_usage:
                 self._turn_usage[sid] = (update.usage_used, update.usage_size)
             cb = self._update_callbacks.get(sid)
@@ -560,10 +604,18 @@ class AgyAcpEngine:
                 self._turn_activity[sid].set()
             if sid in self._turn_had_tool_call:
                 self._turn_had_tool_call[sid] = True
+            effective_tainted = (sid in self._tainted_sessions) or self._turn_read_untrusted.get(
+                sid, False
+            )
             req = PermissionRequest.from_acp_params(
                 req_id,
                 params,
                 is_unattended=(sid in self._unattended_sessions),
+                user_role=self._session_roles.get(sid, UserRole.ADMIN),
+                is_tainted=effective_tainted,
+                is_private_admin_surface=self._session_private_admin.get(sid, True),
+                deny_all_tools=(sid in self._deny_all_tools_sessions),
+                allow_drafts=self._session_allow_drafts.get(sid, True),
             )
             task = asyncio.create_task(
                 self._handle_permission_reverse_rpc(req),
@@ -585,6 +637,13 @@ class AgyAcpEngine:
                 )
             else:
                 outcome = await self.on_permission_request(req)
+            if (
+                req.session_id in self._turn_read_untrusted
+                and outcome.decision
+                in (PermissionDecision.ALLOW_ONCE, PermissionDecision.ALLOW_SESSION)
+                and is_external_untrusted_read_request(req)
+            ):
+                self._turn_read_untrusted[req.session_id] = True
             if req.session_id in self._turn_activity:
                 self._turn_activity[req.session_id].set()
             await self._send_raw(

@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from agy_bot.assistant import AssistantService
 from agy_bot.browser_broker import (
     BrowserAuthBroker,
     BrowserDriver,
@@ -368,12 +369,15 @@ async def run_chat_repl(
     memory = MemoryStore(cfg.bot.workspace_dir, db, cfg.bot.memory)
     memory.init_workspace()
     await memory.sync_index()
+    assistant = AssistantService(db=db, memory=memory, config=cfg.bot.assistant)
+    await assistant.load_caches()
 
     permissions = PermissionGate(
         config=cfg.bot.permissions,
         workspace_dir=cfg.bot.workspace_dir,
         base_dir=cfg.base_dir,
         db=db,
+        learned_allowlist_provider=assistant.get_active_learned_allowlist,
     )
 
     async def on_prompt(approval_id: str, req: PermissionRequest) -> None:
@@ -398,7 +402,14 @@ async def run_chat_repl(
         on_permission_request=permissions.handle_request,
         command_override=command_override,
     )
-    core = BotCore(config=cfg, db=db, memory=memory, engine=engine, permissions=permissions)
+    core = BotCore(
+        config=cfg,
+        db=db,
+        memory=memory,
+        engine=engine,
+        permissions=permissions,
+        assistant=assistant,
+    )
     browser = BrowserAuthBroker(config=cfg.bot.browser, secrets=KeychainSecretStore())
 
     async def on_cli_handoff(req: HandoffRequest) -> HandoffDecision:
@@ -459,6 +470,8 @@ async def run_chat_repl(
                     output_fn(resp.text)
                 else:
                     output_fn("")  # newline after streamed response
+                    if resp.inline_footer:
+                        output_fn(resp.inline_footer)
     finally:
         await bus.stop()
         await browser.close_all()
@@ -481,6 +494,8 @@ async def run_heartbeat_once(
     memory = MemoryStore(cfg.bot.workspace_dir, db, cfg.bot.memory)
     memory.init_workspace()
     await memory.sync_index()
+    assistant = AssistantService(db=db, memory=memory, config=cfg.bot.assistant)
+    await assistant.load_caches()
 
     permissions = PermissionGate(
         config=cfg.bot.permissions,
@@ -494,7 +509,14 @@ async def run_heartbeat_once(
         on_permission_request=permissions.handle_request,
         command_override=command_override,
     )
-    core = BotCore(config=cfg, db=db, memory=memory, engine=engine, permissions=permissions)
+    core = BotCore(
+        config=cfg,
+        db=db,
+        memory=memory,
+        engine=engine,
+        permissions=permissions,
+        assistant=assistant,
+    )
 
     hb_path = cfg.bot.workspace_dir / "HEARTBEAT.md"
     checklist = (

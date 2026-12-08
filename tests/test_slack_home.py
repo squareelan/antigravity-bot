@@ -191,3 +191,170 @@ async def test_large_file_modal_uses_safe_append_never_truncates(tmp_path: Path)
     assert updated.startswith("# Big Memory")
     assert "Brand new appended milestone fact" in updated
     assert len(updated) > len(big_text)
+
+
+async def test_app_home_m6_assistant_sections_unique_actions_stale_sync_and_modal_rev_bump(
+    tmp_path: Path,
+) -> None:
+    from agy_bot.assistant import AssistantService
+    from agy_bot.config import AssistantConfig
+    from agy_bot.slack_feedback import SlackFeedbackController
+
+    controller, _, memory, db, _ = await _make_home_controller(tmp_path)
+    assistant = AssistantService(db=db, memory=memory, config=AssistantConfig())
+    await assistant.load_caches()
+    client = AsyncMock()
+    client.chat_postMessage.return_value = {"ok": True, "ts": "777.0001"}
+    feedback = SlackFeedbackController(
+        allowed_user_ids={"U_IAN"},
+        db=db,
+        assistant=assistant,
+        get_client=lambda: client,
+        resolve_channel=AsyncMock(return_value="D_IAN"),
+    )
+    controller.set_assistant(assistant, feedback=feedback)
+
+    # Seed >5 items per section to prove bounded rendering (<=5) and unique action_ids!
+    for i in range(7):
+        await assistant.add_working_memory(kind="focus", text=f"Focus item {i} " + ("x" * 150))
+        await assistant.add_priority(rank="P1", title=f"Priority {i} " + ("y" * 150))
+        s = await assistant.stage_suggestion(
+            kind="memory",
+            signature=f"mem:home:{i}",
+            title=f"Mem {i}",
+            detail=f"Detail {i} " + ("z" * 150),
+            provenance="email_alert",
+            payload={"category": "fact", "mem_key": f"k_{i}", "content": f"val_{i}"},
+        )
+        assert s is not None
+        if i == 0:
+            await feedback.post_suggestion_cards([s])
+
+    await controller.publish_home("U_IAN", client)
+    view = client.views_publish.call_args.kwargs["view"]
+    blocks = view["blocks"]
+    assert len(blocks) < 100
+    for blk in blocks:
+        if blk.get("type") == "section":
+            assert len(blk["text"]["text"]) <= 3000
+
+    # Verify bounded rendering: <=5 items per section and <=120-char item clipping!
+    focus_sec = next(
+        b["text"]["text"]
+        for b in blocks
+        if b.get("type") == "section" and "*Active focus*" in b["text"]["text"]
+    )
+    assert focus_sec.count("\n• ") == 5
+    for line in focus_sec.splitlines()[1:]:
+        assert len(line) <= 145 and line.endswith("…")
+
+    pri_sec = next(
+        b["text"]["text"]
+        for b in blocks
+        if b.get("type") == "section" and "*Top priorities*" in b["text"]["text"]
+    )
+    assert pri_sec.count("\n• ") == 5
+    for line in pri_sec.splitlines()[1:]:
+        assert len(line) <= 145 and line.endswith("…")
+
+    home_sug_approve_ids = [
+        el["action_id"]
+        for b in blocks
+        if b.get("type") == "actions"
+        for el in b.get("elements") or []
+        if el["action_id"].startswith("home_sug_approve_")
+    ]
+    assert len(home_sug_approve_ids) == 5
+    home_undo_ids = [
+        b["accessory"]["action_id"]
+        for b in blocks
+        if isinstance(b.get("accessory"), dict)
+        and b["accessory"]["action_id"].startswith("home_undo_")
+    ]
+    assert len(home_undo_ids) == 5
+
+    # Verify all action_ids across the entire Home view are strictly unique!
+    action_ids: list[str] = []
+    for blk in blocks:
+        if blk.get("type") == "actions":
+            for el in blk.get("elements") or []:
+                action_ids.append(el["action_id"])
+        acc = blk.get("accessory")
+        if isinstance(acc, dict) and "action_id" in acc:
+            action_ids.append(acc["action_id"])
+    assert len(action_ids) == len(set(action_ids))
+
+    # Verify register_on_gateway anchored regex dispatch via SlackEventGateway.dispatch_action!
+    from agy_bot.config import SlackConfig
+    from agy_bot.secrets import InMemorySecretStore
+    from agy_bot.slack_gateway import SlackEventGateway
+
+    gw = SlackEventGateway(
+        config=SlackConfig(enabled=True, allowed_user_ids=["U_IAN"]),
+        secrets=InMemorySecretStore(),
+        db=db,
+    )
+    controller.register_on_gateway(gw)
+    feedback.register_on_gateway(gw)
+
+    # Approving suggestion via gateway regex dispatch syncs its DM card AND republishes Home!
+    pending = await assistant.list_pending_suggestions(limit=10)
+    sug_with_dm = next(s for s in pending if s.dm_message_ts)
+    dispatched = await gw.dispatch_action(
+        {
+            "user": {"id": "U_IAN"},
+            "actions": [
+                {"action_id": f"home_sug_approve_{sug_with_dm.id}", "value": sug_with_dm.id}
+            ],
+        },
+        client,
+    )
+    assert dispatched is True
+    assert client.chat_update.call_count == 1
+    assert any(m.mem_key == "k_0" for m in await assistant.list_long_term_memories())
+
+    # Stale click on already-approved suggestion resolves idempotently and republishes Home!
+    pub_before = client.views_publish.call_count
+    await controller.handle_home_suggestion_approve(
+        {"user": {"id": "U_IAN"}, "actions": [{"value": sug_with_dm.id}]}, client
+    )
+    assert client.views_publish.call_count == pub_before + 1
+
+    # Unauthorized user clicking Home Undo is ignored!
+    recent = await assistant.list_recent_changes(limit=5)
+    target_chg = recent[0].change_id
+    await controller.handle_home_undo(
+        {"user": {"id": "U_OTHER"}, "actions": [{"value": target_chg}]}, client
+    )
+    assert (await db.get_audit_log(target_chg)).status == "applied"
+
+    # Authorized admin clicking Home Undo reverts change & republishes Home!
+    await controller.handle_home_undo(
+        {"user": {"id": "U_IAN"}, "actions": [{"value": target_chg}]}, client
+    )
+    assert (await db.get_audit_log(target_chg)).status == "undone"
+
+    # Modal save bumps state_rev AND curated_memory_rev immediately!
+    rev_before = await assistant.get_state_rev()
+    cur_before = await assistant.get_curated_memory_rev()
+    _, mtime_ns = memory.read_editable_file("USER.md")
+    meta = json.dumps({"filename": "USER.md", "mode": "replace", "mtime_ns": mtime_ns})
+    saved = await controller.handle_modal_submission(
+        {
+            "user": {"id": "U_IAN"},
+            "view": {
+                "private_metadata": meta,
+                "state": {
+                    "values": {
+                        "content_block": {
+                            "content_input": {"value": "# User\nUpdated from Home modal.\n"}
+                        }
+                    }
+                },
+            },
+        },
+        client,
+    )
+    assert saved is True
+    assert (await assistant.get_state_rev()) > rev_before
+    assert (await assistant.get_curated_memory_rev()) > cur_before

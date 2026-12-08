@@ -7,6 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from agy_bot.assistant import AssistantService
 from agy_bot.config import (
     BrowserSiteConfig,
     normalize_site_url,
@@ -22,28 +23,42 @@ from agy_bot.slack_stream import slack_call_with_retry
 logger = logging.getLogger("agy_bot.slack_home")
 
 MAX_MODAL_TEXT_CHARS = 3000
+MAX_HOME_ITEM_CHARS = 120
 
 ACTION_TOGGLE_PAUSE = "agy_home_toggle_pause"
 ACTION_RUN_HEARTBEAT = "agy_home_run_heartbeat"
 ACTION_NEW_DM_SESSION = "agy_home_new_dm"
+ACTION_EDIT_SOUL = "agy_home_edit_soul"
 ACTION_EDIT_USER = "agy_home_edit_user"
 ACTION_EDIT_MEMORY = "agy_home_edit_memory"
 ACTION_EDIT_HEARTBEAT = "agy_home_edit_heartbeat"
 ACTION_ADD_SITE = "agy_home_add_site"
+ACTION_HOME_SUG_APPROVE_PREFIX = "home_sug_approve_"
+ACTION_HOME_SUG_DISMISS_PREFIX = "home_sug_dismiss_"
+ACTION_HOME_UNDO_PREFIX = "home_undo_"
 VIEW_EDIT_FILE = "agy_modal_edit_file"
 VIEW_ADD_SITE = "agy_modal_add_site"
 
 _ACTION_TO_FILENAME = {
+    ACTION_EDIT_SOUL: "SOUL.md",
     ACTION_EDIT_USER: "USER.md",
     ACTION_EDIT_MEMORY: "MEMORY.md",
     ACTION_EDIT_HEARTBEAT: "HEARTBEAT.md",
 }
 
 _FILE_TITLES = {
+    "SOUL.md": "Edit persona (SOUL.md)",
     "USER.md": "Edit profile (USER.md)",
     "MEMORY.md": "Edit memory (MEMORY.md)",
     "HEARTBEAT.md": "Edit heartbeat checklist",
 }
+
+
+def _clip_item(text: str, limit: int = MAX_HOME_ITEM_CHARS) -> str:
+    cleaned = " ".join(str(text).split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
 
 
 def build_restricted_home_view() -> dict[str, Any]:
@@ -75,6 +90,10 @@ def build_owner_home_view(
     has_heartbeat_trigger: bool,
     sites: list[dict[str, Any]] | None = None,
     can_add_site: bool = False,
+    working_memory: list[Any] | None = None,
+    priorities: list[Any] | None = None,
+    pending_suggestions: list[Any] | None = None,
+    recent_changes: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Render the owner's visual Slack App Home control panel."""
     state_label = "Paused" if paused else "Active"
@@ -154,6 +173,12 @@ def build_owner_home_view(
             "elements": [
                 {
                     "type": "button",
+                    "text": {"type": "plain_text", "text": "Edit SOUL.md"},
+                    "action_id": ACTION_EDIT_SOUL,
+                    "value": "SOUL.md",
+                },
+                {
+                    "type": "button",
                     "text": {"type": "plain_text", "text": "Edit USER.md"},
                     "action_id": ACTION_EDIT_USER,
                     "value": "USER.md",
@@ -173,6 +198,129 @@ def build_owner_home_view(
             ],
         },
     ]
+
+    if (
+        working_memory is not None
+        or priorities is not None
+        or pending_suggestions is not None
+        or recent_changes is not None
+    ):
+        blocks.append({"type": "divider"})
+        focus_items = list(working_memory or [])[:5]
+        focus_lines = (
+            [
+                f"• ({w.kind}) {_clip_item(w.text, MAX_HOME_ITEM_CHARS)}"
+                for w in focus_items
+            ]
+            if focus_items
+            else ["_No active short-term focus items._"]
+        )
+        blocks.append(
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "*Active focus*\n" + "\n".join(focus_lines),
+                },
+            }
+        )
+
+        pri_items = list(priorities or [])[:5]
+        pri_lines = (
+            [
+                f"• *[{p.rank}]* {_clip_item(p.title, MAX_HOME_ITEM_CHARS)}"
+                + (f" _(due {p.due_date})_" if getattr(p, "due_date", "") else "")
+                for p in pri_items
+            ]
+            if pri_items
+            else ["_No active priorities._"]
+        )
+        blocks.append(
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "*Top priorities*\n" + "\n".join(pri_lines),
+                },
+            }
+        )
+
+        sug_items = list(pending_suggestions or [])[:5]
+        if sug_items:
+            blocks.append(
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"*Pending suggestions ({len(sug_items)})*",
+                    },
+                }
+            )
+            for s in sug_items:
+                blocks.append(
+                    {
+                        "type": "section",
+                        "text": {
+                            "type": "mrkdwn",
+                            "text": (
+                                f"• `{s.kind}` *{_clip_item(s.title, 80)}* — "
+                                f"{_clip_item(s.detail, MAX_HOME_ITEM_CHARS)}"
+                            ),
+                        },
+                    }
+                )
+                blocks.append(
+                    {
+                        "type": "actions",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "Approve"},
+                                "style": "primary",
+                                "action_id": f"{ACTION_HOME_SUG_APPROVE_PREFIX}{s.id}",
+                                "value": s.id,
+                            },
+                            {
+                                "type": "button",
+                                "text": {"type": "plain_text", "text": "Dismiss"},
+                                "action_id": f"{ACTION_HOME_SUG_DISMISS_PREFIX}{s.id}",
+                                "value": s.id,
+                            },
+                        ],
+                    }
+                )
+
+        chg_items = list(recent_changes or [])[:5]
+        if chg_items:
+            blocks.append(
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": "*Recent learned changes*",
+                    },
+                }
+            )
+            for c in chg_items:
+                status_tag = " _(undone)_" if getattr(c, "status", "") == "undone" else ""
+                sec_block: dict[str, Any] = {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": (
+                            f"• `{c.change_id}` [T{c.tier}] "
+                            f"{_clip_item(c.summary, MAX_HOME_ITEM_CHARS)}{status_tag}"
+                        ),
+                    },
+                }
+                if getattr(c, "status", "applied") == "applied":
+                    sec_block["accessory"] = {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "Undo"},
+                        "action_id": f"{ACTION_HOME_UNDO_PREFIX}{c.change_id}",
+                        "value": c.change_id,
+                    }
+                blocks.append(sec_block)
 
     if can_add_site or sites:
         site_lines = (
@@ -404,6 +552,8 @@ class SlackAppHomeController:
         notify_user: NotifyUserCallback | None = None,
         resolve_dm_channel: Callable[[], Awaitable[str]] | None = None,
         browser: Any | None = None,
+        assistant: AssistantService | None = None,
+        feedback: Any | None = None,
     ) -> None:
         self.allowed_user_ids = allowed_user_ids
         self.core = core
@@ -414,12 +564,21 @@ class SlackAppHomeController:
         self._notify_user = notify_user
         self._resolve_dm_channel = resolve_dm_channel
         self._browser = browser
+        self.assistant = assistant
+        self._feedback = feedback
 
     def set_browser_broker(self, browser: Any) -> None:
         self._browser = browser
 
     def set_heartbeat_trigger(self, trigger: HeartbeatTrigger) -> None:
         self._trigger_heartbeat = trigger
+
+    def set_assistant(
+        self, assistant: AssistantService | None, feedback: Any | None = None
+    ) -> None:
+        self.assistant = assistant
+        if feedback is not None:
+            self._feedback = feedback
 
     async def publish_home(self, user_id: str, client: Any) -> None:
         if user_id not in self.allowed_user_ids:
@@ -434,6 +593,16 @@ class SlackAppHomeController:
         recent_runs = await self.db.list_recent_job_runs(limit=5)
         recent_approvals = await self.db.list_recent_approvals(limit=5)
         sites = self._browser.list_sites_status() if self._browser is not None else None
+        working_memory = None
+        priorities = None
+        pending_suggestions = None
+        recent_changes = None
+        if self.assistant is not None:
+            working_memory = await self.assistant.list_working_memory(status="active")
+            priorities = await self.assistant.list_priorities()
+            pending_suggestions = await self.assistant.list_pending_suggestions(limit=5)
+            recent_changes = await self.assistant.list_recent_changes(limit=5)
+
         view = build_owner_home_view(
             paused=self.core.paused,
             gateways=gateways,
@@ -442,6 +611,10 @@ class SlackAppHomeController:
             has_heartbeat_trigger=self._trigger_heartbeat is not None,
             sites=sites,
             can_add_site=self._browser is not None,
+            working_memory=working_memory,
+            priorities=priorities,
+            pending_suggestions=pending_suggestions,
+            recent_changes=recent_changes,
         )
         await slack_call_with_retry(client.views_publish, user_id=user_id, view=view)
 
@@ -531,8 +704,57 @@ class SlackAppHomeController:
                 )
             return False
 
+        if self.assistant is not None:
+            await self.assistant.bump_state_rev(curated=True)
+
         await self.publish_home(user_id, client)
         return True
+
+    async def handle_home_suggestion_approve(self, body: dict[str, Any], client: Any) -> None:
+        user_id = str((body.get("user") or {}).get("id", ""))
+        if user_id not in self.allowed_user_ids:
+            return
+        sug_id = str(((body.get("actions") or [{}])[0] or {}).get("value", "")).strip()
+        ok = True
+        msg = ""
+        if sug_id and self._feedback is not None:
+            ok, msg = await self._feedback.resolve_suggestion_and_sync(
+                sug_id, action="approve", client=client
+            )
+        elif sug_id and self.assistant is not None:
+            ok, msg, _ = await self.assistant.approve_suggestion(
+                sug_id,
+                static_vips=self.core.config.events.email_filters.vip_senders,
+            )
+        if not ok and msg and self._notify_user is not None:
+            sug = await self.db.get_suggestion(sug_id) if sug_id else None
+            if sug is not None and sug.status == "pending":
+                await self._notify_user(msg)
+        await self.publish_home(user_id, client)
+
+    async def handle_home_suggestion_dismiss(self, body: dict[str, Any], client: Any) -> None:
+        user_id = str((body.get("user") or {}).get("id", ""))
+        if user_id not in self.allowed_user_ids:
+            return
+        sug_id = str(((body.get("actions") or [{}])[0] or {}).get("value", "")).strip()
+        if sug_id and self._feedback is not None:
+            await self._feedback.resolve_suggestion_and_sync(
+                sug_id, action="dismiss", client=client
+            )
+        elif sug_id and self.assistant is not None:
+            await self.assistant.dismiss_suggestion(sug_id)
+        await self.publish_home(user_id, client)
+
+    async def handle_home_undo(self, body: dict[str, Any], client: Any) -> None:
+        user_id = str((body.get("user") or {}).get("id", ""))
+        if user_id not in self.allowed_user_ids:
+            return
+        change_id = str(((body.get("actions") or [{}])[0] or {}).get("value", "")).strip()
+        if change_id and self.assistant is not None:
+            res = await self.assistant.undo(change_id)
+            if not res.ok and res.conflict and self._notify_user is not None:
+                await self._notify_user(res.message)
+        await self.publish_home(user_id, client)
 
     async def handle_open_add_site_modal(self, body: dict[str, Any], client: Any) -> None:
         user_id = str((body.get("user") or {}).get("id", ""))
@@ -603,9 +825,23 @@ class SlackAppHomeController:
         gateway.register_action_handler(ACTION_TOGGLE_PAUSE, self.handle_toggle_pause)
         gateway.register_action_handler(ACTION_RUN_HEARTBEAT, self.handle_run_heartbeat)
         gateway.register_action_handler(ACTION_NEW_DM_SESSION, self.handle_new_dm_session)
+        gateway.register_action_handler(ACTION_EDIT_SOUL, self.handle_open_edit_modal)
         gateway.register_action_handler(ACTION_EDIT_USER, self.handle_open_edit_modal)
         gateway.register_action_handler(ACTION_EDIT_MEMORY, self.handle_open_edit_modal)
         gateway.register_action_handler(ACTION_EDIT_HEARTBEAT, self.handle_open_edit_modal)
         gateway.register_action_handler(ACTION_ADD_SITE, self.handle_open_add_site_modal)
+        if hasattr(gateway, "register_action_pattern"):
+            gateway.register_action_pattern(
+                rf"^{ACTION_HOME_SUG_APPROVE_PREFIX}[a-zA-Z0-9_]+$",
+                self.handle_home_suggestion_approve,
+            )
+            gateway.register_action_pattern(
+                rf"^{ACTION_HOME_SUG_DISMISS_PREFIX}[a-zA-Z0-9_]+$",
+                self.handle_home_suggestion_dismiss,
+            )
+            gateway.register_action_pattern(
+                rf"^{ACTION_HOME_UNDO_PREFIX}[a-zA-Z0-9_]+$",
+                self.handle_home_undo,
+            )
         gateway.register_view_handler(VIEW_EDIT_FILE, self.handle_modal_submission)
         gateway.register_view_handler(VIEW_ADD_SITE, self.handle_add_site_submission)

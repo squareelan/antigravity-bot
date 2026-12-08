@@ -31,11 +31,20 @@ permissions:
     - ".ssh"
     - "Library/Keychains"
   unattended_allow_drafts: true
+  # Family role scoping (used for users assigned role `family` under slack.users)
+  family_calendar_ids: []
+  family_gmail_label: "Family"
+  family_allow_write: true
+  normal_allowed_tools:
+    - search_web
+    - read_url_content
 
 slack:
   enabled: true
-  # Set your Slack member ID (e.g. U0123456789) in config.local.yaml before running Slack mode.
+  # Set per-user roles (`admin`, `family`, `normal`) in config.local.yaml before running Slack mode.
+  # Legacy `allowed_user_ids` entries still work and default to `admin`.
   allowed_user_ids: []
+  users: {}
   # Optional DM or channel ID for proactive alerts; if empty, resolved via conversations.open.
   proactive_channel_id: ""
   stream_update_interval_sec: 0.6

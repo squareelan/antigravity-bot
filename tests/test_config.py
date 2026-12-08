@@ -89,3 +89,61 @@ def test_config_local_yaml_deep_merge(tmp_path: Path) -> None:
     cfg = load_app_config(tmp_path, require_slack_allowlist=True)
     assert cfg.bot.slack.allowed_user_ids == ["U_LOCAL"]
     assert cfg.bot.slack.stream_update_interval_sec == 0.6
+
+
+def test_slack_user_roles_validation_and_legacy_merge(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        "slack:\n"
+        "  enabled: true\n"
+        "  allowed_user_ids: ['U_LEGACY']\n"
+        "  users:\n"
+        "    U_ADMIN: admin\n"
+        "    U_FAMILY: family\n"
+        "    U_NORMAL: normal\n"
+        "permissions:\n"
+        "  family_calendar_ids: ['fam@group.calendar.google.com']\n"
+        "  family_gmail_label: 'Family'\n"
+        "  family_allow_write: true\n",
+        encoding="utf-8",
+    )
+    cfg = load_app_config(tmp_path, require_slack_allowlist=True)
+    assert cfg.bot.slack.role_for_user("U_LEGACY") == "admin"
+    assert cfg.bot.slack.role_for_user("U_ADMIN") == "admin"
+    assert cfg.bot.slack.role_for_user("U_FAMILY") == "family"
+    assert cfg.bot.slack.role_for_user("U_NORMAL") == "normal"
+    assert cfg.bot.slack.role_for_user("U_UNKNOWN") is None
+    assert cfg.bot.slack.admin_user_ids() == ["U_LEGACY", "U_ADMIN"]
+    assert cfg.bot.permissions.family_calendar_ids == ["fam@group.calendar.google.com"]
+
+    # Reject invalid role name.
+    (tmp_path / "config.yaml").write_text(
+        "slack:\n  enabled: true\n  users:\n    U1: superuser\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError):
+        load_app_config(tmp_path, require_slack_allowlist=True)
+
+    # Require at least one admin when Slack is enabled.
+    (tmp_path / "config.yaml").write_text(
+        "slack:\n  enabled: true\n  users:\n    U_FAM: family\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="At least one admin"):
+        load_app_config(tmp_path, require_slack_allowlist=True)
+
+
+def test_assistant_and_consolidation_config_defaults_and_validation(tmp_path: Path) -> None:
+    cfg = load_app_config(tmp_path)
+    assert cfg.bot.assistant.max_working_memory_items == 15
+    assert cfg.bot.assistant.allowlist_approval_threshold == 3
+    assert cfg.schedules.consolidation.enabled is True
+    assert cfg.schedules.consolidation.cron == "0 18 * * *"
+    assert cfg.schedules.consolidation.misfire_grace_minutes == 180
+    assert cfg.schedules.consolidation.include_external_digest is True
+
+    (tmp_path / "schedules.yaml").write_text(
+        'consolidation:\n  enabled: true\n  cron: "bad cron"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="Invalid cron"):
+        load_app_config(tmp_path)

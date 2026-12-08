@@ -14,7 +14,7 @@ from typing import Any
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
-from agy_bot.config import SlackConfig
+from agy_bot.config import SlackConfig, UserRole
 from agy_bot.db import Database
 from agy_bot.events import (
     BotEvent,
@@ -161,14 +161,19 @@ class SlackEventGateway:
         self.config = config
         self.secrets = secrets
         self.db = db
-        self._allowed_users = set(config.allowed_user_ids)
+        self._user_roles = config.effective_users()
+        self._allowed_users = set(self._user_roles.keys())
+        self._admin_users = config.admin_user_ids()
         self._app = app
+        self._bot_user_id: str = ""
+        self._thread_history_warned = False
         self._wall_clock = wall_clock
         self._mono_clock = mono_clock
         self._handler: AsyncSocketModeHandler | None = None
         self._sink: EventSink | None = None
         self._watchdog: SleepWakeWatchdog | None = None
-        self._cached_proactive_channel: str = config.proactive_channel_id
+        self._cached_proactive_channel: str = ""
+        self._proactive_channel_warned: bool = False
         self._connected = False
         self._last_event_at: str | None = None
         self._last_activity_mono: float = mono_clock()
@@ -176,7 +181,11 @@ class SlackEventGateway:
         self._last_error: str = ""
         self._home_handler: HomeOpenHandler | None = None
         self._action_handlers: dict[str, ActionHandler] = {}
+        self._action_patterns: list[tuple[re.Pattern[str], ActionHandler]] = []
         self._view_handlers: dict[str, ViewSubmitHandler] = {}
+        self._bound_action_ids: set[str] = set()
+        self._bound_view_ids: set[str] = set()
+        self._listeners_wired: bool = False
 
     @property
     def client(self) -> Any:
@@ -184,17 +193,62 @@ class SlackEventGateway:
             raise RuntimeError("Slack AsyncApp not initialized")
         return self._app.client
 
+    def role_for_user(self, user_id: str | None) -> UserRole | None:
+        if not user_id:
+            return None
+        return self._user_roles.get(user_id)
+
     def is_allowed_user(self, user_id: str | None) -> bool:
-        return bool(user_id) and user_id in self._allowed_users
+        return self.role_for_user(user_id) is not None
+
+    def is_admin_user(self, user_id: str | None) -> bool:
+        return self.role_for_user(user_id) == UserRole.ADMIN
 
     def set_home_handler(self, handler: HomeOpenHandler) -> None:
         self._home_handler = handler
 
     def register_action_handler(self, action_id: str, handler: ActionHandler) -> None:
         self._action_handlers[action_id] = handler
+        if (
+            self._listeners_wired
+            and self._app is not None
+            and action_id not in self._bound_action_ids
+        ):
+            self._register_bolt_action(self._app, action_id, handler)
+
+    def register_action_pattern(
+        self, pattern: str | re.Pattern[str], handler: ActionHandler
+    ) -> None:
+        compiled = re.compile(pattern) if isinstance(pattern, str) else pattern
+        self._action_patterns.append((compiled, handler))
+        if self._listeners_wired and self._app is not None:
+            self._register_bolt_action(self._app, compiled, handler)
 
     def register_view_handler(self, callback_id: str, handler: ViewSubmitHandler) -> None:
         self._view_handlers[callback_id] = handler
+        if (
+            self._listeners_wired
+            and self._app is not None
+            and callback_id not in self._bound_view_ids
+        ):
+            self._register_bolt_view(self._app, callback_id, handler)
+
+    async def dispatch_action(self, body: dict[str, Any], client: Any) -> bool:
+        """Dispatch a Slack interactive action directly (enforcing admin auth, useful in tests)."""
+        user_id = str((body.get("user") or {}).get("id", ""))
+        actions = body.get("actions") or []
+        action_id = str((actions[0] if actions else {}).get("action_id", ""))
+        if not self.is_admin_user(user_id):
+            logger.warning("Rejected Slack action %s from non-admin user %s", action_id, user_id)
+            return False
+        if action_id in self._action_handlers:
+            await self._action_handlers[action_id](body, client)
+            return True
+        for compiled, handler in self._action_patterns:
+            if compiled.search(action_id):
+                await handler(body, client)
+                return True
+        return False
 
     async def resolve_context_key(
         self,
@@ -203,17 +257,107 @@ class SlackEventGateway:
         ts: str,
         thread_ts: str | None,
         is_dm: bool,
+        user_role: UserRole = UserRole.ADMIN,
     ) -> tuple[str, str]:
-        """Return (context_key, reply_thread_ts) following ADR-004."""
+        """Return (context_key, reply_thread_ts) following ADR-004, isolated by user role."""
         if not is_dm:
             root_ts = thread_ts or ts
-            return f"thread:{channel}:{root_ts}", root_ts
+            if user_role == UserRole.ADMIN:
+                return f"thread:{channel}:{root_ts}", root_ts
+            return f"thread:{channel}:{root_ts}:{user_role.value}", root_ts
 
-        if thread_ts and thread_ts != ts:
+        if user_role == UserRole.ADMIN and thread_ts and thread_ts != ts:
             candidate = f"thread:{channel}:{thread_ts}"
             if await self.db.get_session(candidate) is not None:
                 return candidate, thread_ts
         return f"dm:{channel}", ""
+
+    def _strip_bot_mention_prefix(self, text: str, *, is_mention: bool) -> str:
+        if is_mention:
+            return _MENTION_PREFIX_RE.sub("", text).strip()
+        if self._bot_user_id:
+            prefix_re = re.compile(rf"^(?:<@{re.escape(self._bot_user_id)}>\s*)+")
+            return prefix_re.sub("", text).strip()
+        return text.strip()
+
+    @staticmethod
+    def _thread_cursor_key(channel: str, thread_ts: str, role: UserRole) -> str:
+        return f"slack:thread_cursor:{channel}:{thread_ts}:{role.value}"
+
+    async def _advance_thread_cursor(
+        self, channel: str, thread_ts: str, role: UserRole, ts: str
+    ) -> None:
+        key = self._thread_cursor_key(channel, thread_ts, role)
+        current = await self.db.get_cursor(key)
+        if self._parse_ts(ts) > self._parse_ts(current):
+            await self.db.set_cursor(key, ts)
+
+    async def _fetch_unseen_thread_context(
+        self,
+        *,
+        channel: str,
+        thread_ts: str,
+        current_ts: str,
+        role: UserRole,
+        max_messages: int = 15,
+        max_chars: int = 4000,
+    ) -> tuple[str, bool]:
+        """Fetch earlier unseen messages in a Slack channel thread + non-admin presence flag."""
+        if self._app is None or not channel or not thread_ts or thread_ts == current_ts:
+            return "", False
+        cursor_key = self._thread_cursor_key(channel, thread_ts, role)
+        saved_cursor = await self.db.get_cursor(cursor_key)
+        saved_num = self._parse_ts(saved_cursor)
+        current_num = self._parse_ts(current_ts)
+
+        try:
+            resp = await slack_call_with_retry(
+                self.client.conversations_replies,
+                channel=channel,
+                ts=thread_ts,
+                limit=30,
+            )
+        except Exception as exc:
+            if not self._thread_history_warned:
+                self._thread_history_warned = True
+                logger.warning(
+                    "Could not fetch Slack thread replies via conversations.replies "
+                    "(ensure channels:history / groups:history scopes are installed): %s",
+                    exc,
+                )
+            else:
+                logger.debug(
+                    "Slack thread replies fetch skipped for %s/%s: %s", channel, thread_ts, exc
+                )
+            return "", False
+
+        unseen_entries: list[tuple[str, bool]] = []
+        for msg in resp.get("messages") or []:
+            msg_ts = str(msg.get("ts", ""))
+            msg_num = self._parse_ts(msg_ts)
+            if msg_num <= 0 or msg_num >= current_num:
+                continue
+            if saved_cursor is not None and msg_num <= saved_num:
+                continue
+            if msg.get("bot_id") or msg.get("bot_profile"):
+                continue
+            msg_user = str(msg.get("user", ""))
+            if not self.is_allowed_user(msg_user):
+                continue
+            text = self._strip_bot_mention_prefix(str(msg.get("text", "")), is_mention=False)
+            if not text:
+                continue
+            unseen_entries.append((f"- <@{msg_user}>: {text}", not self.is_admin_user(msg_user)))
+
+        if not unseen_entries:
+            return "", False
+
+        selected = unseen_entries[-max_messages:]
+        has_non_admin = any(is_non_admin for _, is_non_admin in selected)
+        rendered = "\n".join(line for line, _ in selected)
+        if len(rendered) > max_chars:
+            rendered = rendered[-max_chars:]
+        return rendered, has_non_admin
 
     async def handle_incoming_slack_event(
         self,
@@ -231,19 +375,21 @@ class SlackEventGateway:
             return False
 
         user_id = str(event.get("user", ""))
-        if not self.is_allowed_user(user_id):
+        user_role = self.role_for_user(user_id)
+        if user_role is None:
             logger.warning("Ignoring Slack message from unauthorized user: %s", user_id)
             return False
 
         channel = str(event.get("channel", ""))
         channel_type = str(event.get("channel_type", ""))
-        is_dm = (not is_mention) and (channel_type == "im" or channel.startswith("D"))
+        is_private_dm = (channel_type == "im") or (
+            channel.startswith("D") and channel_type != "mpim"
+        )
+        is_private_admin_surface = is_private_dm and (user_role == UserRole.ADMIN)
         ts = str(event.get("ts", ""))
         thread_ts = event.get("thread_ts")
         raw_text = str(event.get("text", ""))
-        cleaned_text = (
-            _MENTION_PREFIX_RE.sub("", raw_text).strip() if is_mention else raw_text.strip()
-        )
+        cleaned_text = self._strip_bot_mention_prefix(raw_text, is_mention=is_mention)
         files = event.get("files") or []
 
         if not cleaned_text and not files:
@@ -253,8 +399,28 @@ class SlackEventGateway:
             channel=channel,
             ts=ts,
             thread_ts=str(thread_ts) if thread_ts else None,
-            is_dm=is_dm,
+            is_dm=is_private_dm,
+            user_role=user_role,
         )
+
+        prompt_text = cleaned_text
+        thread_has_non_admin = False
+        if not is_private_dm and reply_thread_ts and ts:
+            if thread_ts and str(thread_ts) != ts and not cleaned_text.startswith("!"):
+                thread_ctx, thread_has_non_admin = await self._fetch_unseen_thread_context(
+                    channel=channel,
+                    thread_ts=reply_thread_ts,
+                    current_ts=ts,
+                    role=user_role,
+                )
+                if thread_ctx:
+                    prompt_text = (
+                        "[Earlier messages in this Slack thread]\n"
+                        f"{thread_ctx}\n\n"
+                        "[Latest message]\n"
+                        f"{cleaned_text}"
+                    )
+            await self._advance_thread_cursor(channel, reply_thread_ts, user_role, ts)
 
         # Canonical `(channel, ts)` key ensures live Socket Mode events, reconnect replays,
         # and `conversations.history` catch-up fetches deduplicate atomically in SQLite.
@@ -273,22 +439,25 @@ class SlackEventGateway:
             reply_target=ReplyTarget(
                 channel=channel,
                 thread_ts=reply_thread_ts,
-                extra={"message_ts": ts, "user_id": user_id},
+                extra={"message_ts": ts, "user_id": user_id, "user_role": user_role.value},
             ),
             payload={
-                "text": cleaned_text,
+                "text": prompt_text,
                 "user_id": user_id,
+                "user_role": user_role.value,
                 "channel": channel,
                 "message_ts": ts,
                 "thread_ts": reply_thread_ts,
-                "is_dm": is_dm,
+                "is_dm": is_private_dm,
+                "is_private_admin_surface": is_private_admin_surface,
+                "thread_has_non_admin": thread_has_non_admin,
                 "files": files,
             },
             is_unattended=False,
         )
         self._last_event_at = datetime.now(UTC).isoformat()
         self._last_activity_mono = self._mono_clock()
-        if is_dm and channel and ts:
+        if is_private_dm and channel and ts:
             await self._advance_dm_cursor(channel, ts)
         if self._sink is None:
             return False
@@ -420,28 +589,76 @@ class SlackEventGateway:
         return published_count
 
     async def resolve_proactive_channel(self) -> str:
-        """Return configured proactive channel ID, or open/cache DM with primary allowed user."""
+        """Fail-closed proactive DM resolver: validates `D...` via `im:read` or opens admin DM."""
         if self._cached_proactive_channel:
             return self._cached_proactive_channel
-        if not self.config.allowed_user_ids:
-            raise SlackConfigError("Cannot resolve proactive DM channel without allowed_user_ids")
-        resp = await self.client.conversations_open(users=self.config.allowed_user_ids[0])
+        if not self._admin_users:
+            raise SlackConfigError("Cannot resolve proactive DM channel without an admin user")
+
+        configured = self.config.proactive_channel_id.strip()
+        if configured:
+            if configured.startswith("D"):
+                try:
+                    info = await self.client.conversations_info(channel=configured)
+                    ch = info.get("channel") or {}
+                    if (
+                        ch.get("is_im") is True
+                        and not ch.get("is_mpim")
+                        and str(ch.get("user", "")) in self._admin_users
+                    ):
+                        self._cached_proactive_channel = configured
+                        return configured
+                    self._warn_proactive_fallback(
+                        f"Configured proactive_channel_id {configured!r} is not a 1:1 admin DM "
+                        "(falling back to admin DM via conversations.open)"
+                    )
+                except Exception as exc:
+                    self._warn_proactive_fallback(
+                        f"Could not verify proactive_channel_id {configured!r} via "
+                        f"conversations.info ({exc}); falling back to conversations.open"
+                    )
+            else:
+                self._warn_proactive_fallback(
+                    f"Configured proactive_channel_id {configured!r} is not a 1:1 DM (D...); "
+                    "refusing shared channel and falling back to admin DM"
+                )
+
+        resp = await self.client.conversations_open(users=self._admin_users[0])
         channel_id = str((resp.get("channel") or {}).get("id", ""))
         if not channel_id:
             raise RuntimeError(f"conversations_open returned no channel id: {resp}")
         self._cached_proactive_channel = channel_id
         return channel_id
 
+    def _warn_proactive_fallback(self, message: str) -> None:
+        if not self._proactive_channel_warned:
+            self._proactive_channel_warned = True
+            logger.warning(message)
+
     def _wire_bolt_listeners(self, app: AsyncApp) -> None:
+        if self._listeners_wired:
+            return
+        self._listeners_wired = True
+
         @app.event("message")
         async def _on_message(body: dict[str, Any], event: dict[str, Any]) -> None:
-            if event.get("channel_type") != "im":
+            channel_type = str(event.get("channel_type", ""))
+            if channel_type == "im":
+                await self.handle_incoming_slack_event(
+                    event,
+                    is_mention=False,
+                    envelope_event_id=str(body.get("event_id", "")),
+                )
                 return
-            await self.handle_incoming_slack_event(
-                event,
-                is_mention=False,
-                envelope_event_id=str(body.get("event_id", "")),
-            )
+            if channel_type in ("channel", "group"):
+                channel = str(event.get("channel", ""))
+                thread_ts = str(event.get("thread_ts", ""))
+                if channel and thread_ts and await self.db.has_thread_session(channel, thread_ts):
+                    await self.handle_incoming_slack_event(
+                        event,
+                        is_mention=False,
+                        envelope_event_id=str(body.get("event_id", "")),
+                    )
 
         @app.event("app_mention")
         async def _on_mention(body: dict[str, Any], event: dict[str, Any]) -> None:
@@ -460,41 +677,54 @@ class SlackEventGateway:
         for action_id, handler in self._action_handlers.items():
             self._register_bolt_action(app, action_id, handler)
 
+        for compiled, handler in self._action_patterns:
+            self._register_bolt_action(app, compiled, handler)
+
         for callback_id, handler in self._view_handlers.items():
             self._register_bolt_view(app, callback_id, handler)
 
     def _register_bolt_action(
-        self, app: AsyncApp, action_id: str, handler: ActionHandler
+        self, app: AsyncApp, matcher: str | re.Pattern[str], handler: ActionHandler
     ) -> None:
-        @app.action(action_id)
+        is_exact = isinstance(matcher, str)
+        if is_exact:
+            self._bound_action_ids.add(matcher)
+        label = matcher if is_exact else matcher.pattern
+
+        @app.action(matcher)
         async def _on_action(ack: Callable[[], Awaitable[None]], body: dict[str, Any], client: Any):
             await ack()
             user_id = str((body.get("user") or {}).get("id", ""))
-            if not self.is_allowed_user(user_id):
+            if not self.is_admin_user(user_id):
                 logger.warning(
-                    "Rejected Slack action %s from unauthorized user %s", action_id, user_id
+                    "Rejected Slack action %s from non-admin user %s", label, user_id
                 )
                 return
-            await handler(body, client)
+            target = self._action_handlers.get(matcher, handler) if is_exact else handler
+            await target(body, client)
 
     def _register_bolt_view(
         self, app: AsyncApp, callback_id: str, handler: ViewSubmitHandler
     ) -> None:
+        self._bound_view_ids.add(callback_id)
+
         @app.view(callback_id)
         async def _on_view(ack: Callable[[], Awaitable[None]], body: dict[str, Any], client: Any):
             await ack()
             user_id = str((body.get("user") or {}).get("id", ""))
-            if not self.is_allowed_user(user_id):
+            if not self.is_admin_user(user_id):
                 logger.warning(
-                    "Rejected Slack modal %s from unauthorized user %s", callback_id, user_id
+                    "Rejected Slack modal %s from non-admin user %s", callback_id, user_id
                 )
                 return
-            await handler(body, client)
+            target = self._view_handlers.get(callback_id, handler)
+            await target(body, client)
 
     async def start(self, sink: EventSink) -> None:
-        if not self._allowed_users:
+        if not self._allowed_users or not self._admin_users:
             raise SlackConfigError(
-                "slack.allowed_user_ids cannot be empty when starting SlackEventGateway"
+                "slack.users / slack.allowed_user_ids must include at least one admin user "
+                "when starting SlackEventGateway"
             )
         bot_token = self.secrets.get(SecretKey.SLACK_BOT_TOKEN)
         app_token = self.secrets.get(SecretKey.SLACK_APP_TOKEN)
@@ -517,6 +747,9 @@ class SlackEventGateway:
             self._last_error = ""
             self._last_activity_mono = self._mono_clock()
             logger.info("SlackEventGateway connected via Socket Mode")
+            with contextlib.suppress(Exception):
+                auth_info = await asyncio.wait_for(self.client.auth_test(), timeout=5.0)
+                self._bot_user_id = str(auth_info.get("user_id", ""))
             await self.catch_up_missed_dms()
         except Exception as exc:
             if is_permanent_slack_auth_error(exc):

@@ -80,6 +80,33 @@ async def test_cli_chat_repl_multi_turn_and_interactive_approval(tmp_path: Path)
     assert "[Approval required] tool=run_command" in joined
 
 
+async def test_cli_chat_repl_wires_assistant_and_prints_inline_footer(tmp_path: Path) -> None:
+    await run_init(tmp_path)
+    action_turn = (
+        'Noted!\n<ollie_actions>[{"op":"priority_add","rank":"P0",'
+        '"title":"CLI Priority"}]</ollie_actions>'
+    )
+    scripted_inputs = iter(["!priorities", action_turn, "!priorities", "/quit"])
+    outputs: list[str] = []
+
+    def fake_input(_prompt: str) -> str:
+        try:
+            return next(scripted_inputs)
+        except StopIteration as exc:
+            raise EOFError from exc
+
+    rc = await run_chat_repl(
+        tmp_path,
+        input_fn=fake_input,
+        output_fn=outputs.append,
+        command_override=[sys.executable, "-u", str(FAKE_ACP_SCRIPT)],
+    )
+    assert rc == 0
+    joined = "\n".join(outputs)
+    assert "_Saved:" in joined
+    assert "CLI Priority" in joined
+
+
 async def test_cli_run_enforces_single_instance_lock(tmp_path: Path) -> None:
     await run_init(tmp_path)
     store = InMemorySecretStore({SecretKey.SLACK_BOT_TOKEN: "xoxb-lock-test"})

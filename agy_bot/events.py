@@ -21,6 +21,7 @@ class EventKind(StrEnum):
     SCHEDULE_HEARTBEAT = "schedule.heartbeat"
     SCHEDULE_CRON = "schedule.cron"
     SCHEDULE_MAINTENANCE = "schedule.maintenance"
+    SCHEDULE_CONSOLIDATION = "schedule.consolidation"
     MESSAGE_RECEIVED = "message.received"
     INTERACTION_RECEIVED = "interaction.received"
     EMAIL_RECEIVED = "email.received"
