@@ -211,13 +211,14 @@ class SlackFeedbackController:
         sender_addr: str = "",
         subject: str = "",
         job_id: str = "",
+        channel_id: str = "",
     ) -> tuple[str, str, str]:
         """Post a proactive alert split into <=2900-char Block Kit chunks with feedback buttons.
 
         Returns `(channel_id, root_ts, alert_id)`.
         """
         client = self._get_client()
-        channel = await self._resolve_channel()
+        channel = channel_id.strip() or await self._resolve_channel()
         body = markdown_to_mrkdwn(text)
         if event_kind == "email.received":
             label = (sender or sender_addr or "Unknown sender").strip()

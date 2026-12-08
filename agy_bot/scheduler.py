@@ -202,14 +202,13 @@ class ScheduledEventGateway:
                     else:
                         self._in_flight.discard("maintenance")
 
-        # 2. Respect pause and quiet hours for user-facing proactive checks.
+        # 2. Respect pause; check quiet hours (jobs with ignore_quiet_hours still run).
         if self._is_paused():
             return emitted
-        if is_in_quiet_hours(now, self.config.quiet_hours):
-            return emitted
+        in_quiet = is_in_quiet_hours(now, self.config.quiet_hours)
 
-        # 3. Periodic heartbeat with sleep/wake misfire guard.
-        if self.config.heartbeat.enabled and "heartbeat" not in self._in_flight:
+        # 3. Periodic heartbeat with sleep/wake misfire guard (suppressed in quiet hours).
+        if not in_quiet and self.config.heartbeat.enabled and "heartbeat" not in self._in_flight:
             last_hb = _parse_iso_dt(await self.db.get_cursor(_CURSOR_HEARTBEAT))
             if last_hb is None:
                 # First boot: initialize cursor to now so startup doesn't immediately spam.
@@ -234,6 +233,8 @@ class ScheduledEventGateway:
         # 4. Named cron jobs with UNIQUE(job_id, scheduled_for) at-most-once misfire guard.
         for job in self.config.jobs:
             if not job.enabled or job.id in self._in_flight:
+                continue
+            if in_quiet and not job.ignore_quiet_hours:
                 continue
             prev_trigger: datetime = croniter(job.cron, now).get_prev(datetime)
             lag_min = (now - prev_trigger).total_seconds() / 60.0
@@ -260,6 +261,10 @@ class ScheduledEventGateway:
                     "scheduled_for": slot_key,
                     "prompt": job.prompt,
                     "silence_tokens": ["HEARTBEAT_OK", "NO_ACTION"],
+                    "target_channel_id": job.target_channel_id,
+                    "allow_network_read": job.allow_network_read,
+                    "allow_aside_read": job.allow_aside_read,
+                    "allowed_gsheets_write_ids": list(job.allowed_gsheets_write_ids),
                 },
                 is_unattended=True,
             )
@@ -271,7 +276,7 @@ class ScheduledEventGateway:
 
         # 5. Daily adaptive consolidation job (provenance-isolated two-pass learner).
         cons = self.config.consolidation
-        if cons.enabled and "consolidation" not in self._in_flight:
+        if not in_quiet and cons.enabled and "consolidation" not in self._in_flight:
             prev_cons: datetime = croniter(cons.cron, now).get_prev(datetime)
             lag_min = (now - prev_cons).total_seconds() / 60.0
             if 0 <= lag_min <= cons.misfire_grace_minutes:

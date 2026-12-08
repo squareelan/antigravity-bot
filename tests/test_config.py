@@ -10,13 +10,16 @@ from pydantic import ValidationError
 from agy_bot.config import load_app_config
 
 
-def test_load_default_repo_configs() -> None:
+def test_load_default_repo_configs(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    cfg = load_app_config(repo_root, require_slack_allowlist=False)
+    for name in ("config.yaml", "schedules.yaml", "events.yaml"):
+        src = (repo_root / name).read_text(encoding="utf-8")
+        (tmp_path / name).write_text(src, encoding="utf-8")
+    cfg = load_app_config(tmp_path, require_slack_allowlist=False)
 
     assert cfg.bot.agy.sandbox is True
-    assert cfg.bot.workspace_dir == (repo_root / "workspace").resolve()
-    assert cfg.bot.data_dir == (repo_root / "data").resolve()
+    assert cfg.bot.workspace_dir == (tmp_path / "workspace").resolve()
+    assert cfg.bot.data_dir == (tmp_path / "data").resolve()
     assert cfg.bot.permissions.mode == "sandboxed_confirm"
     assert cfg.schedules.heartbeat.interval_minutes == 30
     assert cfg.schedules.jobs[0].id == "morning_briefing"
@@ -146,4 +149,68 @@ def test_assistant_and_consolidation_config_defaults_and_validation(tmp_path: Pa
         encoding="utf-8",
     )
     with pytest.raises(ValidationError, match="Invalid cron"):
+        load_app_config(tmp_path)
+
+
+def test_schedules_and_events_local_overlays_merge_and_validate(tmp_path: Path) -> None:
+    (tmp_path / "schedules.yaml").write_text(
+        "quiet_hours:\n  start: '22:00'\n  end: '08:00'\n"
+        "jobs:\n"
+        "  - id: morning_briefing\n"
+        "    cron: '30 8 * * 1-5'\n"
+        "    prompt: 'base morning'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "schedules.local.yaml").write_text(
+        "jobs:\n"
+        "  - id: stock_pre_market\n"
+        "    cron: '0 6 * * 1-5'\n"
+        "    ignore_quiet_hours: true\n"
+        "    target_channel_id: C0123456789\n"
+        "    allow_network_read: true\n"
+        "    allow_aside_read: true\n"
+        "    allowed_gsheets_write_ids:\n"
+        "      - 1AbCdEfGhIjKlMnOpQrStUvWxYz\n"
+        "    prompt: 'pre-market brief'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "events.yaml").write_text(
+        "email_filters:\n  vip_senders: ['boss@example.com']\n"
+        "routes:\n  email.received:\n    prompt_template: '{subject}'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "events.local.yaml").write_text(
+        "email_filters:\n  vip_senders: ['broker@example.com']\n"
+        "custom_rules:\n"
+        "  - id: trade_fill\n"
+        "    from_contains: ['noreply@broker.example']\n"
+        "    subject_contains: ['order has been executed']\n"
+        "    target_channel_id: C0123456789\n"
+        "    allow_network_read: true\n"
+        "    allowed_gsheets_write_ids: ['1AbCdEfGhIjKlMnOpQrStUvWxYz']\n"
+        "    prompt_template: 'Fill: {subject}'\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_app_config(tmp_path)
+    job_ids = [j.id for j in cfg.schedules.jobs]
+    assert job_ids == ["morning_briefing", "stock_pre_market"]
+    stock = cfg.schedules.jobs[1]
+    assert stock.ignore_quiet_hours is True
+    assert stock.target_channel_id == "C0123456789"
+    assert stock.allow_network_read is True
+    assert stock.allow_aside_read is True
+    assert stock.allowed_gsheets_write_ids == ["1AbCdEfGhIjKlMnOpQrStUvWxYz"]
+
+    assert cfg.events.email_filters.vip_senders == ["boss@example.com", "broker@example.com"]
+    assert len(cfg.events.custom_rules) == 1
+    assert cfg.events.custom_rules[0].id == "trade_fill"
+
+    # Reject invalid channel ID and empty-matcher custom rules.
+    (tmp_path / "schedules.local.yaml").write_text(
+        "jobs:\n  - id: bad_ch\n    cron: '0 6 * * *'\n    target_channel_id: '#investing'\n"
+        "    prompt: 'x'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="Invalid Slack channel ID"):
         load_app_config(tmp_path)

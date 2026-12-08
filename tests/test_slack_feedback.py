@@ -273,3 +273,16 @@ async def test_suggestion_cards_cap_at_5_and_sync_ignoring_message_not_found(
     updated_blocks = client.chat_update.call_args.kwargs["blocks"]
     assert any(b["type"] == "actions" for b in updated_blocks)
     assert any(b["type"] == "context" for b in updated_blocks)
+
+
+async def test_post_proactive_alert_honors_explicit_target_channel_id(tmp_path: Path) -> None:
+    fb, _, _, client = await _make_feedback_stack(tmp_path)
+    ch, ts, _ = await fb.post_proactive_alert(
+        event_kind="schedule.cron",
+        text="Pre-market stock brief",
+        job_id="stock_pre_market",
+        channel_id="C_INVESTING",
+    )
+    assert ch == "C_INVESTING"
+    assert ts == "101.0001"
+    assert client.chat_postMessage.call_args.kwargs["channel"] == "C_INVESTING"

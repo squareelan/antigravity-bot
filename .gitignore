@@ -6,6 +6,8 @@ venv/
 .env
 .env.*
 config.local.yaml
+schedules.local.yaml
+events.local.yaml
 
 # Runtime state, personal workspace memory, logs, locks, and staged attachments
 data/

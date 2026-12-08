@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parseaddr
 
-from agy_bot.config import EventsConfig, QuietHoursConfig
+from agy_bot.config import EmailMatchRuleConfig, EventsConfig, QuietHoursConfig
 from agy_bot.directives import escape_untrusted_text
 from agy_bot.scheduler import is_in_quiet_hours
 
@@ -38,6 +38,11 @@ class EmailRouteDecision:
     is_vip: bool = False
     prompt: str = ""
     silence_tokens: tuple[str, ...] = ("NO_ACTION", "HEARTBEAT_OK")
+    rule_id: str = ""
+    target_channel_id: str = ""
+    allow_network_read: bool = False
+    allow_aside_read: bool = False
+    allowed_gsheets_write_ids: tuple[str, ...] = ()
 
 
 def _escape_untrusted(value: str) -> str:
@@ -136,12 +141,26 @@ class EventRouter:
             return True
         return "x-auto-response-suppress" in lowered
 
+    @staticmethod
+    def _matches_custom_rule(rule: EmailMatchRuleConfig, email: IncomingEmail) -> bool:
+        if not rule.enabled:
+            return False
+        sender_hay = f"{email.sender} {email.sender_address}".lower()
+        subj_hay = email.subject.lower()
+        body_hay = email.preview.lower()
+        both_hay = f"{subj_hay}\n{body_hay}"
+        if rule.from_contains and not any(t.lower() in sender_hay for t in rule.from_contains):
+            return False
+        if rule.subject_contains and not any(t.lower() in subj_hay for t in rule.subject_contains):
+            return False
+        if rule.body_contains and not any(t.lower() in body_hay for t in rule.body_contains):
+            return False
+        if not rule.subject_or_body_contains:
+            return True
+        return any(t.lower() in both_hay for t in rule.subject_or_body_contains)
+
     def route_email(self, email: IncomingEmail, *, now: datetime) -> EmailRouteDecision:
         """Deterministically filter or frame an incoming email without spending LLM tokens."""
-        route = self.events_config.routes.get("email.received")
-        if route is None or not route.enabled:
-            return EmailRouteDecision(should_process=False, reason="route_disabled")
-
         sender_addr = email.sender_address
         dom = _domain_pattern(sender_addr)
         filters = self.events_config.email_filters
@@ -155,7 +174,7 @@ class EventRouter:
                 is_vip=self.is_vip_sender(sender_addr),
             )
 
-        # 2. Exact learned mute overrides everything (including static/domain VIPs).
+        # 2. Exact learned mute overrides everything (including custom rules and VIPs).
         if sender_addr and sender_addr in muted:
             return EmailRouteDecision(
                 should_process=False,
@@ -178,6 +197,52 @@ class EventRouter:
         vip = exact_learned_vip or (bool(dom) and dom in learned_vips) or self._is_static_vip(
             sender_addr
         )
+
+        # 5b. Explicit custom rules (e.g., Seeking Alpha Quant alerts, Robinhood trade fills).
+        for rule in self.events_config.custom_rules:
+            if not self._matches_custom_rule(rule, email):
+                continue
+            if (
+                not rule.bypass_bulk_filter
+                and not vip
+                and filters.skip_bulk_and_lists
+                and self._is_bulk_or_list(email.headers)
+            ):
+                return EmailRouteDecision(
+                    should_process=False,
+                    reason=f"custom_rule_bulk:{rule.id}",
+                    is_vip=vip,
+                    rule_id=rule.id,
+                )
+            if rule.respect_quiet_hours and is_in_quiet_hours(now, self.quiet_hours):
+                return EmailRouteDecision(
+                    should_process=False,
+                    reason=f"custom_rule_quiet_hours:{rule.id}",
+                    is_vip=vip,
+                    rule_id=rule.id,
+                )
+            prompt = rule.prompt_template.format(
+                sender=_escape_untrusted(email.sender),
+                subject=_escape_untrusted(email.subject),
+                date=_escape_untrusted(email.date),
+                preview=_escape_untrusted(email.preview),
+            )
+            return EmailRouteDecision(
+                should_process=True,
+                reason=f"custom_rule:{rule.id}",
+                is_vip=vip,
+                prompt=prompt,
+                silence_tokens=tuple(rule.silence_tokens or ["NO_ACTION", "HEARTBEAT_OK"]),
+                rule_id=rule.id,
+                target_channel_id=rule.target_channel_id,
+                allow_network_read=rule.allow_network_read,
+                allow_aside_read=rule.allow_aside_read,
+                allowed_gsheets_write_ids=tuple(rule.allowed_gsheets_write_ids),
+            )
+
+        route = self.events_config.routes.get("email.received")
+        if route is None or not route.enabled:
+            return EmailRouteDecision(should_process=False, reason="route_disabled")
 
         # 6. Static ignore_senders and bulk/list headers apply to non-VIP senders.
         if not vip:

@@ -418,6 +418,7 @@ class BotRuntime:
                 return resp
 
             if self.slack is not None:
+                target_channel = str(event.payload.get("target_channel_id") or "").strip()
                 if self.feedback is not None:
                     posted_ch, posted_ts, _ = await self.feedback.post_proactive_alert(
                         event_kind=event.kind.value,
@@ -425,10 +426,13 @@ class BotRuntime:
                         sender=str(event.payload.get("sender") or ""),
                         sender_addr=str(event.payload.get("sender_address") or ""),
                         subject=str(event.payload.get("subject") or ""),
-                        job_id=str(job_id or ""),
+                        job_id=str(job_id or event.payload.get("rule_id") or ""),
+                        channel_id=target_channel,
                     )
                 else:
-                    posted_ch, posted_ts = await self._post_proactive_to_slack(event, resp.text)
+                    posted_ch, posted_ts = await self._post_proactive_to_slack(
+                        event, resp.text, channel_id=target_channel
+                    )
                 if posted_ts and resp.session_id:
                     await self.db.upsert_session(
                         f"thread:{posted_ch}:{posted_ts}",
@@ -459,9 +463,11 @@ class BotRuntime:
             if job_id and self.scheduler is not None:
                 self.scheduler.mark_job_finished(str(job_id))
 
-    async def _post_proactive_to_slack(self, event: BotEvent, text: str) -> tuple[str, str]:
+    async def _post_proactive_to_slack(
+        self, event: BotEvent, text: str, *, channel_id: str = ""
+    ) -> tuple[str, str]:
         assert self.slack is not None
-        channel = await self.slack.resolve_proactive_channel()
+        channel = channel_id.strip() or await self.slack.resolve_proactive_channel()
         body = markdown_to_mrkdwn(text)
         if event.kind == EventKind.EMAIL_RECEIVED:
             sender = str(event.payload.get("sender") or "Unknown sender").strip()

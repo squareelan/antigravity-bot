@@ -149,6 +149,9 @@ class AgyAcpEngine:
         self._deny_all_tools_sessions: set[str] = set()
         self._session_private_admin: dict[str, bool] = {}
         self._session_allow_drafts: dict[str, bool] = {}
+        self._session_allow_network_read: dict[str, bool] = {}
+        self._session_allow_aside_read: dict[str, bool] = {}
+        self._session_allowed_gsheets_write_ids: dict[str, frozenset[str]] = {}
         self._session_roles: dict[str, UserRole] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._permission_tasks: dict[str, set[asyncio.Task[None]]] = {}
@@ -337,6 +340,9 @@ class AgyAcpEngine:
         is_private_admin_surface: bool = True,
         deny_all_tools: bool = False,
         allow_drafts: bool = True,
+        allow_network_read: bool = False,
+        allow_aside_read: bool = False,
+        allowed_gsheets_write_ids: frozenset[str] = frozenset(),
         timeout_seconds: float | None = None,
     ) -> TurnResult:
         """Send a prompt on `session_id`, serializing concurrent turns on the same session."""
@@ -367,6 +373,9 @@ class AgyAcpEngine:
                 self._deny_all_tools_sessions.add(session_id)
             self._session_private_admin[session_id] = is_private_admin_surface
             self._session_allow_drafts[session_id] = allow_drafts
+            self._session_allow_network_read[session_id] = allow_network_read
+            self._session_allow_aside_read[session_id] = allow_aside_read
+            self._session_allowed_gsheets_write_ids[session_id] = allowed_gsheets_write_ids
             self._session_roles[session_id] = user_role
 
             try:
@@ -411,6 +420,9 @@ class AgyAcpEngine:
                 self._deny_all_tools_sessions.discard(session_id)
                 self._session_private_admin.pop(session_id, None)
                 self._session_allow_drafts.pop(session_id, None)
+                self._session_allow_network_read.pop(session_id, None)
+                self._session_allow_aside_read.pop(session_id, None)
+                self._session_allowed_gsheets_write_ids.pop(session_id, None)
                 self._session_roles.pop(session_id, None)
 
     async def _await_with_idle_timeout(
@@ -616,6 +628,11 @@ class AgyAcpEngine:
                 is_private_admin_surface=self._session_private_admin.get(sid, True),
                 deny_all_tools=(sid in self._deny_all_tools_sessions),
                 allow_drafts=self._session_allow_drafts.get(sid, True),
+                allow_network_read=self._session_allow_network_read.get(sid, False),
+                allow_aside_read=self._session_allow_aside_read.get(sid, False),
+                allowed_gsheets_write_ids=self._session_allowed_gsheets_write_ids.get(
+                    sid, frozenset()
+                ),
             )
             task = asyncio.create_task(
                 self._handle_permission_reverse_rpc(req),

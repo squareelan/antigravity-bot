@@ -93,7 +93,25 @@ _PURE_READONLY_PLUGIN_SUBCMDS: dict[str, frozenset[str]] = {
         }
     ),
     "gdocs": frozenset({"get", "read", "info", "comments", "list", "structure"}),
-    "gsheets": frozenset({"get", "read", "info", "list", "values", "metadata"}),
+    "gsheets": frozenset(
+        {
+            "get",
+            "read",
+            "read-all",
+            "read-links",
+            "info",
+            "list",
+            "list-sheets",
+            "list-named-ranges",
+            "list-filter-views",
+            "list-revisions",
+            "list-comments",
+            "inspect-cell",
+            "get-settings",
+            "values",
+            "metadata",
+        }
+    ),
     "gslides": frozenset({"get", "read", "info", "list", "metadata"}),
 }
 
@@ -144,6 +162,12 @@ _ASIDE_BROWSER_TOOL_RE = re.compile(
     r"(?:^|[:/_.-])aside[:/_.-]+(?:repl|exec)$",
     re.IGNORECASE,
 )
+_ASIDE_ANY_TOOL_RE = re.compile(
+    r"(?:^|[:/_.-])aside[:/_.-]+(?:repl|exec|browser_profiles|memory_search)$",
+    re.IGNORECASE,
+)
+_GSHEETS_SAFE_MUTATE_SUBCMDS: frozenset[str] = frozenset({"write", "append"})
+_SPREADSHEET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,128}$")
 
 _WRITE_TOOL_NAMES = {
     "write_file",
@@ -231,6 +255,9 @@ class PermissionRequest:
     is_private_admin_surface: bool = True
     deny_all_tools: bool = False
     allow_drafts: bool = True
+    allow_network_read: bool = False
+    allow_aside_read: bool = False
+    allowed_gsheets_write_ids: frozenset[str] = frozenset()
 
     @classmethod
     def from_acp_params(
@@ -244,6 +271,9 @@ class PermissionRequest:
         is_private_admin_surface: bool = True,
         deny_all_tools: bool = False,
         allow_drafts: bool = True,
+        allow_network_read: bool = False,
+        allow_aside_read: bool = False,
+        allowed_gsheets_write_ids: frozenset[str] = frozenset(),
     ) -> PermissionRequest:
         tool_call = params.get("toolCall") or {}
         raw_args = tool_call.get("args") or tool_call.get("rawInput") or {}
@@ -278,6 +308,9 @@ class PermissionRequest:
             is_private_admin_surface=is_private_admin_surface,
             deny_all_tools=deny_all_tools,
             allow_drafts=allow_drafts,
+            allow_network_read=allow_network_read,
+            allow_aside_read=allow_aside_read,
+            allowed_gsheets_write_ids=allowed_gsheets_write_ids,
         )
 
     def target_paths(self) -> list[str]:
@@ -413,6 +446,48 @@ def validate_unattended_safe_draft_cmd(cmd: str) -> bool:
         if low.startswith("-o") and len(low) > 2 and not low.startswith("--"):
             return False
     return True
+
+
+def validate_unattended_scoped_gsheets_write(cmd: str, allowed_ids: frozenset[str]) -> bool:
+    """Validate `gsheets mutate write|append <ID> <RANGE> <DATA>` scoped to allowlisted IDs."""
+    if not allowed_ids or not cmd or not cmd.strip() or _has_unquoted_shell_expansion(cmd):
+        return False
+    tokens = _tokenize_safe_shell(cmd)
+    if not tokens:
+        return False
+    idx = 0
+    if _AGY_ACCOUNT_PREFIX_RE.match(tokens[0]):
+        idx = 1
+    if idx >= len(tokens) or _ENV_ASSIGN_RE.match(tokens[idx]):
+        return False
+    if _resolve_plugin_binary(tokens[idx]) != "gsheets":
+        return False
+    args = tokens[idx + 1 :]
+    if len(args) < 4 or args[0] != "mutate" or args[1] not in _GSHEETS_SAFE_MUTATE_SUBCMDS:
+        return False
+    sheet_id = args[2]
+    if not _SPREADSHEET_ID_RE.match(sheet_id) or sheet_id not in allowed_ids:
+        return False
+    for tok in args[2:]:
+        low = tok.lower()
+        if low in _FORBIDDEN_READONLY_FLAGS or any(
+            low.startswith(f"{flag}=") for flag in _FORBIDDEN_READONLY_FLAGS
+        ):
+            return False
+        if low.startswith("-o") and len(low) > 2 and not low.startswith("--"):
+            return False
+    return True
+
+
+def _is_aside_mcp_request(req: PermissionRequest) -> bool:
+    if _ASIDE_ANY_TOOL_RE.search(req.tool_name or ""):
+        return True
+    if req.tool_name == "call_mcp_tool":
+        server = (
+            str(req.args.get("ServerName") or req.args.get("server_name") or "").strip().lower()
+        )
+        return server == "aside"
+    return False
 
 
 def _resolve_plugin_binary(token: str) -> str | None:
@@ -818,6 +893,10 @@ class PermissionGate:
                         return PolicyAction.DENY, "unattended_external_send_blocked"
                 if validate_pure_readonly_plugin_cmd(cmd, allow_version=True) is not None:
                     return PolicyAction.ALLOW, "unattended_readonly_plugin"
+                if req.allowed_gsheets_write_ids and validate_unattended_scoped_gsheets_write(
+                    cmd, req.allowed_gsheets_write_ids
+                ):
+                    return PolicyAction.ALLOW, "unattended_scoped_gsheets_write"
                 if (
                     req.allow_drafts
                     and self.config.unattended_allow_drafts
@@ -828,7 +907,13 @@ class PermissionGate:
             if self._is_write_tool(req):
                 return PolicyAction.DENY, "unattended_write_blocked"
             if req.tool_name in _UNATTENDED_NETWORK_TOOLS:
+                if req.allow_network_read:
+                    return PolicyAction.ALLOW, "unattended_scoped_network_read"
                 return PolicyAction.DENY, "unattended_network_read_blocked"
+            if _is_aside_mcp_request(req):
+                if req.allow_aside_read:
+                    return PolicyAction.ALLOW, "unattended_scoped_aside_read"
+                return PolicyAction.DENY, "unattended_aside_blocked"
 
         # 4. Non-admin role policy (strictly enforced before admin surface/taint ASK rules).
         if req.user_role == UserRole.NORMAL:

@@ -269,3 +269,110 @@ async def test_event_router_live_override_precedence_and_case_insensitive_escape
     await gw.sync_new_messages(fake_imap)
     assert len(sink.events) == 1
     assert sink.events[0].payload["sender_address"] == "alice@other.example"
+
+
+async def test_custom_email_rules_bypass_bulk_and_forward_target_channel(tmp_path: Path) -> None:
+    from agy_bot.config import EmailMatchRuleConfig
+    from agy_bot.router import IncomingEmail
+
+    events_cfg = EventsConfig(
+        email_filters=EmailFilterConfig(skip_bulk_and_lists=True),
+        routes={"email.received": EventRouteConfig(prompt_template="Generic: {subject}")},
+        custom_rules=[
+            EmailMatchRuleConfig(
+                id="sa_quant_alert",
+                from_contains=["account@seekingalpha.com"],
+                subject_or_body_contains=["Quant", "upgraded", "downgraded", "Rating Alert"],
+                bypass_bulk_filter=True,
+                respect_quiet_hours=False,
+                target_channel_id="C0123456789",
+                allow_network_read=True,
+                allow_aside_read=True,
+                allowed_gsheets_write_ids=["1AbCdEfGhIjKlMnOpQrStUvWxYz"],
+                prompt_template="SA Alert: {subject}\n{preview}",
+            )
+        ],
+    )
+    router = EventRouter(
+        events_config=events_cfg,
+        quiet_hours=QuietHoursConfig(start="22:00", end="08:00"),
+        own_email="ian@gmail.com",
+    )
+
+    # Automated bulk-header Seeking Alpha Quant alert during quiet hours matches custom rule!
+    quiet_time = datetime(2026, 12, 4, 6, 30, tzinfo=LA)
+    sa_email = IncomingEmail(
+        uid=10,
+        uidvalidity=1,
+        message_id="<sa@seekingalpha.com>",
+        sender="Seeking Alpha <account@seekingalpha.com>",
+        subject="Rating Alert: NVDA upgraded to Strong Buy",
+        date="Fri, 4 Dec 2026 06:30:00 -0800",
+        preview="Quant score moved to 4.95",
+        headers={"List-Unsubscribe": "<https://seekingalpha.com/unsub>", "Precedence": "bulk"},
+    )
+    dec = router.route_email(sa_email, now=quiet_time)
+    assert dec.should_process is True
+    assert dec.reason == "custom_rule:sa_quant_alert"
+    assert dec.rule_id == "sa_quant_alert"
+    assert dec.target_channel_id == "C0123456789"
+    assert dec.allow_network_read is True
+    assert dec.allow_aside_read is True
+    assert dec.allowed_gsheets_write_ids == ("1AbCdEfGhIjKlMnOpQrStUvWxYz",)
+    assert "SA Alert: Rating Alert: NVDA upgraded" in dec.prompt
+
+    # Non-matching Seeking Alpha marketing newsletter still falls through to bulk filter!
+    promo_email = IncomingEmail(
+        uid=11,
+        uidvalidity=1,
+        message_id="<promo@seekingalpha.com>",
+        sender="Seeking Alpha <account@seekingalpha.com>",
+        subject="Holiday sale: 50% off Premium",
+        date="Fri, 4 Dec 2026 10:00:00 -0800",
+        preview="Save big today",
+        headers={"List-Unsubscribe": "<https://seekingalpha.com/unsub>"},
+    )
+    dec_promo = router.route_email(promo_email, now=datetime(2026, 12, 4, 10, 0, tzinfo=LA))
+    assert dec_promo.should_process is False
+    assert dec_promo.reason == "bulk_or_list"
+
+    # Learned exact mute still overrides custom rules.
+    router.set_filter_override_provider(lambda: ({"account@seekingalpha.com"}, set()))
+    dec_muted = router.route_email(sa_email, now=quiet_time)
+    assert dec_muted.should_process is False
+    assert dec_muted.reason == "learned_muted_sender"
+
+    # EmailEventGateway forwards target_channel_id and scoped grants in BotEvent.payload.
+    router.set_filter_override_provider(None)
+    db = Database(tmp_path / "bot_custom.db")
+    await db.initialize()
+    sink = _Sink()
+    fake_imap = _FakeImap(
+        uidvalidity=20,
+        uidnext=2,
+        messages={
+            2: build_raw_email_bytes(
+                sender="Seeking Alpha <account@seekingalpha.com>",
+                subject="Rating Alert: ORCL Quant updated",
+                body="Quant rating changed",
+                extra_headers={"List-Unsubscribe": "<mailto:unsub@sa.example>"},
+            )
+        },
+    )
+    gw = EmailEventGateway(
+        config=EmailGatewayConfig(enabled=True, imap_user="ian@gmail.com"),
+        secrets=InMemorySecretStore({SecretKey.GMAIL_IMAP_APP_PASSWORD: "pw"}),
+        db=db,
+        router=router,
+        imap_factory=lambda: fake_imap,
+        now_fn=lambda: quiet_time,
+    )
+    gw._sink = sink
+    await gw.initialize_watermark(fake_imap)
+    await gw.sync_new_messages(fake_imap)
+    assert len(sink.events) == 1
+    p = sink.events[0].payload
+    assert p["rule_id"] == "sa_quant_alert"
+    assert p["target_channel_id"] == "C0123456789"
+    assert p["allow_aside_read"] is True
+    assert p["allowed_gsheets_write_ids"] == ["1AbCdEfGhIjKlMnOpQrStUvWxYz"]

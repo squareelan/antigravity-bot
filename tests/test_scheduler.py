@@ -170,3 +170,51 @@ async def test_daily_consolidation_schedule_grace_overlap_and_manual_trigger(
     assert await gw.trigger_consolidation_now(manual=True) is True
     assert sink.events[-1].kind == EventKind.SCHEDULE_CONSOLIDATION
     assert sink.events[-1].payload["manual"] is True
+
+
+async def test_ignore_quiet_hours_job_fires_and_forwards_channel_and_grants(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "bot_qh.db")
+    await db.initialize()
+    sink = _Sink()
+
+    cfg = SchedulesConfig(
+        quiet_hours=QuietHoursConfig(start="22:00", end="08:00"),
+        heartbeat=HeartbeatConfig(enabled=True, interval_minutes=30),
+        maintenance=MaintenanceConfig(enabled=False),
+        jobs=[
+            CronJobConfig(
+                id="quiet_respecting_job",
+                cron="0 6 * * 1-5",
+                misfire_grace_minutes=60,
+                prompt="Should wait",
+            ),
+            CronJobConfig(
+                id="pre_market_brief",
+                cron="0 6 * * 1-5",
+                misfire_grace_minutes=60,
+                ignore_quiet_hours=True,
+                target_channel_id="C0123456789",
+                allow_network_read=True,
+                allow_aside_read=True,
+                allowed_gsheets_write_ids=["1AbCdEfGhIjKlMnOpQrStUvWxYz"],
+                prompt="Run pre-market brief",
+            ),
+        ],
+    )
+
+    # 06:05 AM PT on Friday Dec 4 2026 is inside quiet_hours (22:00-08:00).
+    early_morning = datetime(2026, 12, 4, 6, 5, tzinfo=LA)
+    gw = ScheduledEventGateway(
+        config=cfg, db=db, workspace_dir=tmp_path / "workspace", now_fn=lambda: early_morning
+    )
+    gw._sink = sink
+    emitted = await gw.tick_once()
+    assert emitted == ["pre_market_brief"]
+    assert len(sink.events) == 1
+    payload = sink.events[0].payload
+    assert payload["target_channel_id"] == "C0123456789"
+    assert payload["allow_network_read"] is True
+    assert payload["allow_aside_read"] is True
+    assert payload["allowed_gsheets_write_ids"] == ["1AbCdEfGhIjKlMnOpQrStUvWxYz"]

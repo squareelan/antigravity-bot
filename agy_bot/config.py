@@ -376,6 +376,31 @@ class ConsolidationConfig(BaseModel):
         return value
 
 
+_SPREADSHEET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,128}$")
+_SLACK_CHANNEL_ID_RE = re.compile(r"^[CDG][A-Z0-9]{6,20}$")
+
+
+def _normalize_spreadsheet_ids(values: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for raw in values:
+        item = raw.strip()
+        if not item:
+            continue
+        if not _SPREADSHEET_ID_RE.match(item):
+            raise ValueError(f"Invalid Google Spreadsheet ID: {raw!r}")
+        cleaned.append(item)
+    return list(dict.fromkeys(cleaned))
+
+
+def _normalize_optional_channel_id(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if not _SLACK_CHANNEL_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid Slack channel ID: {value!r}")
+    return cleaned
+
+
 class CronJobConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -384,6 +409,11 @@ class CronJobConfig(BaseModel):
     cron: str
     misfire_grace_minutes: int = Field(default=120, ge=1, le=1440)
     prompt: str = Field(min_length=1)
+    target_channel_id: str = ""
+    ignore_quiet_hours: bool = False
+    allow_network_read: bool = False
+    allow_aside_read: bool = False
+    allowed_gsheets_write_ids: list[str] = Field(default_factory=list)
 
     @field_validator("cron")
     @classmethod
@@ -391,6 +421,16 @@ class CronJobConfig(BaseModel):
         if not croniter.is_valid(value):
             raise ValueError(f"Invalid cron expression: {value!r}")
         return value
+
+    @field_validator("target_channel_id")
+    @classmethod
+    def _validate_channel_id(cls, value: str) -> str:
+        return _normalize_optional_channel_id(value)
+
+    @field_validator("allowed_gsheets_write_ids")
+    @classmethod
+    def _validate_gsheets_ids(cls, values: list[str]) -> list[str]:
+        return _normalize_spreadsheet_ids(values)
 
 
 class SchedulesConfig(BaseModel):
@@ -431,11 +471,74 @@ class EventRouteConfig(BaseModel):
     prompt_template: str = Field(min_length=1)
 
 
+class EmailMatchRuleConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9_-]+$")
+    enabled: bool = True
+    from_contains: list[str] = Field(default_factory=list)
+    subject_contains: list[str] = Field(default_factory=list)
+    body_contains: list[str] = Field(default_factory=list)
+    subject_or_body_contains: list[str] = Field(default_factory=list)
+    bypass_bulk_filter: bool = True
+    respect_quiet_hours: bool = False
+    target_channel_id: str = ""
+    silence_tokens: list[str] = Field(default_factory=lambda: ["NO_ACTION", "HEARTBEAT_OK"])
+    prompt_template: str = Field(min_length=1)
+    allow_network_read: bool = False
+    allow_aside_read: bool = False
+    allowed_gsheets_write_ids: list[str] = Field(default_factory=list)
+
+    @field_validator(
+        "from_contains",
+        "subject_contains",
+        "body_contains",
+        "subject_or_body_contains",
+    )
+    @classmethod
+    def _strip_match_terms(cls, values: list[str]) -> list[str]:
+        return list(dict.fromkeys(v.strip() for v in values if v and v.strip()))
+
+    @field_validator("target_channel_id")
+    @classmethod
+    def _validate_channel_id(cls, value: str) -> str:
+        return _normalize_optional_channel_id(value)
+
+    @field_validator("allowed_gsheets_write_ids")
+    @classmethod
+    def _validate_gsheets_ids(cls, values: list[str]) -> list[str]:
+        return _normalize_spreadsheet_ids(values)
+
+    @model_validator(mode="after")
+    def _require_at_least_one_matcher(self) -> EmailMatchRuleConfig:
+        if not (
+            self.from_contains
+            or self.subject_contains
+            or self.body_contains
+            or self.subject_or_body_contains
+        ):
+            raise ValueError(
+                f"Email rule {self.id!r} must set at least one matcher "
+                "(from_contains, subject_contains, body_contains, or subject_or_body_contains)"
+            )
+        return self
+
+
 class EventsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     email_filters: EmailFilterConfig = Field(default_factory=EmailFilterConfig)
     routes: dict[str, EventRouteConfig] = Field(default_factory=dict)
+    custom_rules: list[EmailMatchRuleConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _unique_rule_ids(self) -> EventsConfig:
+        seen: set[str] = set()
+        for rule in self.custom_rules:
+            if rule.id in seen:
+                raise ValueError(f"Duplicate custom email rule id: {rule.id!r}")
+            seen.add(rule.id)
+        return self
 
 
 class AppConfig(BaseModel):
@@ -469,19 +572,79 @@ def _deep_merge_dicts(base: dict, override: dict) -> dict:
     return merged
 
 
+def _merge_named_item_list(base_items: object, override_items: object) -> list[dict]:
+    """Merge lists of dict items keyed by `id` (override replaces matching id, else appends)."""
+    merged: list[dict] = []
+    index_by_id: dict[str, int] = {}
+    for raw_list in (base_items, override_items):
+        if not isinstance(raw_list, list):
+            continue
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id", "")).strip()
+            if item_id and item_id in index_by_id:
+                merged[index_by_id[item_id]] = _deep_merge_dicts(
+                    merged[index_by_id[item_id]], item
+                )
+            else:
+                if item_id:
+                    index_by_id[item_id] = len(merged)
+                merged.append(dict(item))
+    return merged
+
+
+def _merge_schedules_dicts(base: dict, override: dict) -> dict:
+    if not override:
+        return dict(base)
+    merged = _deep_merge_dicts(base, {k: v for k, v in override.items() if k != "jobs"})
+    if "jobs" in base or "jobs" in override:
+        merged["jobs"] = _merge_named_item_list(base.get("jobs"), override.get("jobs"))
+    return merged
+
+
+def _merge_events_dicts(base: dict, override: dict) -> dict:
+    if not override:
+        return dict(base)
+    merged = _deep_merge_dicts(base, {k: v for k, v in override.items() if k != "custom_rules"})
+    if "custom_rules" in base or "custom_rules" in override:
+        merged["custom_rules"] = _merge_named_item_list(
+            base.get("custom_rules"), override.get("custom_rules")
+        )
+    # Combine email_filters list fields uniquely when both base and local define them.
+    base_filters = base.get("email_filters")
+    over_filters = override.get("email_filters")
+    if isinstance(base_filters, dict) and isinstance(over_filters, dict):
+        merged_filters = dict(merged.get("email_filters") or {})
+        for key in ("ignore_senders", "vip_senders"):
+            if key in base_filters and key in over_filters:
+                b_vals = base_filters.get(key) or []
+                o_vals = over_filters.get(key) or []
+                if isinstance(b_vals, list) and isinstance(o_vals, list):
+                    merged_filters[key] = list(dict.fromkeys([*b_vals, *o_vals]))
+        merged["email_filters"] = merged_filters
+    return merged
+
+
 def load_app_config(
     base_dir: Path,
     *,
     require_slack_allowlist: bool = False,
 ) -> AppConfig:
-    """Load and validate config.yaml (+ optional config.local.yaml), schedules.yaml, events.yaml."""
+    """Load config/schedules/events YAML plus optional gitignored `*.local.yaml` overlays."""
     root = base_dir.resolve()
     bot_raw = _load_yaml_dict(root / "config.yaml")
     local_override = _load_yaml_dict(root / "config.local.yaml")
     if local_override:
         bot_raw = _deep_merge_dicts(bot_raw, local_override)
-    schedules_raw = _load_yaml_dict(root / "schedules.yaml")
-    events_raw = _load_yaml_dict(root / "events.yaml")
+    schedules_raw = _merge_schedules_dicts(
+        _load_yaml_dict(root / "schedules.yaml"),
+        _load_yaml_dict(root / "schedules.local.yaml"),
+    )
+    events_raw = _merge_events_dicts(
+        _load_yaml_dict(root / "events.yaml"),
+        _load_yaml_dict(root / "events.local.yaml"),
+    )
 
     bot = BotConfig.model_validate(bot_raw).resolve_paths(root)
     if require_slack_allowlist:
