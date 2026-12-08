@@ -140,6 +140,10 @@ _WORKSPACE_READ_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 _UNATTENDED_NETWORK_TOOLS: frozenset[str] = frozenset({"read_url_content", "search_web"})
+_ASIDE_BROWSER_TOOL_RE = re.compile(
+    r"(?:^|[:/_.-])aside[:/_.-]+(?:repl|exec)$",
+    re.IGNORECASE,
+)
 
 _WRITE_TOOL_NAMES = {
     "write_file",
@@ -507,9 +511,18 @@ def extract_signal4_candidate(
 
 
 def is_external_untrusted_read_request(req: PermissionRequest) -> bool:
-    """Return True if `req` reads external untrusted data (web, curl/wget, or Workspace plugins)."""
+    """Return True if `req` reads external untrusted data (web, Aside, curl/wget, or plugins)."""
     if req.tool_name in _UNATTENDED_NETWORK_TOOLS:
         return True
+    if _ASIDE_BROWSER_TOOL_RE.search(req.tool_name or ""):
+        return True
+    if req.tool_name == "call_mcp_tool":
+        server = (
+            str(req.args.get("ServerName") or req.args.get("server_name") or "").strip().lower()
+        )
+        tool = str(req.args.get("ToolName") or req.args.get("tool_name") or "").strip().lower()
+        if server == "aside" and tool in ("repl", "exec"):
+            return True
     if req.tool_name in _SHELL_TOOL_NAMES or req.tool_kind == "execute":
         cmd = req.command_line()
         if not cmd:

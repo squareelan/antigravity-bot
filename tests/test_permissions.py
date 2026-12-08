@@ -614,6 +614,50 @@ async def test_m6_pure_readonly_validator_blocks_file_writers_and_smuggling() ->
         )
         assert is_external_untrusted_read_request(req) is True, ext_cmd
 
+    # Aside MCP browser reads (`repl`/`exec`) also trigger turn-scoped untrusted tainting,
+    # while `browser_profiles` (metadata only) does not.
+    for aside_name in ("aside:repl", "aside:exec", "mcp_aside_repl", "aside__exec"):
+        assert (
+            is_external_untrusted_read_request(
+                PermissionRequest(
+                    request_id="aside1",
+                    session_id="s1",
+                    tool_name=aside_name,
+                    tool_kind="other",
+                    tool_title="Aside browser",
+                    options=DEFAULT_OPTIONS,
+                )
+            )
+            is True
+        ), aside_name
+    assert (
+        is_external_untrusted_read_request(
+            PermissionRequest(
+                request_id="aside2",
+                session_id="s1",
+                tool_name="call_mcp_tool",
+                tool_kind="other",
+                tool_title="Aside MCP",
+                args={"ServerName": "aside", "ToolName": "repl"},
+                options=DEFAULT_OPTIONS,
+            )
+        )
+        is True
+    )
+    assert (
+        is_external_untrusted_read_request(
+            PermissionRequest(
+                request_id="aside3",
+                session_id="s1",
+                tool_name="aside:browser_profiles",
+                tool_kind="read",
+                tool_title="List profiles",
+                options=DEFAULT_OPTIONS,
+            )
+        )
+        is False
+    )
+
 
 async def test_m6_unattended_tainted_shared_surface_and_signal4_policies(tmp_path: Path) -> None:
     gate, db, workspace = await _make_gate(tmp_path, mode="sandboxed_confirm")
