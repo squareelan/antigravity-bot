@@ -748,8 +748,19 @@ class PermissionGate:
         if not allowed_cals or len(tokens) < 3:
             return PolicyAction.DENY, "family_calendar_not_configured"
 
+        for tok in tokens[3:]:
+            low = tok.lower()
+            if low in _FORBIDDEN_READONLY_FLAGS or any(
+                low.startswith(f"{flag}=") for flag in _FORBIDDEN_READONLY_FLAGS
+            ):
+                return PolicyAction.DENY, "family_calendar_file_flag_denied"
+
         namespace, subcmd = tokens[1], tokens[2]
         if namespace == "readonly":
+            if "*" in allowed_cals:
+                if subcmd not in _PURE_READONLY_PLUGIN_SUBCMDS["gcalendar"]:
+                    return PolicyAction.DENY, "family_calendar_subcommand_denied"
+                return PolicyAction.ALLOW, "family_calendar_readonly_all"
             if subcmd not in _FAMILY_GCAL_READONLY_SUBCMDS:
                 return PolicyAction.DENY, "family_calendar_subcommand_denied"
         elif namespace == "mutate":
@@ -757,6 +768,8 @@ class PermissionGate:
                 return PolicyAction.DENY, "family_calendar_write_disabled"
             if subcmd not in _FAMILY_GCAL_MUTATE_SUBCMDS:
                 return PolicyAction.DENY, "family_calendar_subcommand_denied"
+            if "*" in allowed_cals:
+                return PolicyAction.ALLOW, "family_calendar_mutate"
         else:
             return PolicyAction.DENY, "family_calendar_namespace_denied"
 
@@ -786,13 +799,21 @@ class PermissionGate:
         if not family_label or len(tokens) < 3:
             return PolicyAction.DENY, "family_gmail_not_configured"
 
-        # Block local file reading/attachment flags so local Mac files cannot be exfiltrated.
+        # Block local file reading/attachment/output flags so Mac files cannot be exfiltrated.
+        forbidden_flags = _GMAIL_FILE_FLAGS | _FORBIDDEN_READONLY_FLAGS
         for tok in tokens[3:]:
-            if tok in _GMAIL_FILE_FLAGS or any(tok.startswith(f"{f}=") for f in _GMAIL_FILE_FLAGS):
+            low = tok.lower()
+            if low in forbidden_flags or any(low.startswith(f"{f}=") for f in forbidden_flags):
+                return PolicyAction.DENY, "family_gmail_file_flag_denied"
+            if low.startswith("-o") and len(low) > 2 and not low.startswith("--"):
                 return PolicyAction.DENY, "family_gmail_file_flag_denied"
 
         namespace, subcmd = tokens[1], tokens[2]
         if namespace == "readonly":
+            if family_label == "*":
+                if subcmd not in _PURE_READONLY_PLUGIN_SUBCMDS["gmail"]:
+                    return PolicyAction.DENY, "family_gmail_subcommand_denied"
+                return PolicyAction.ALLOW, "family_gmail_readonly_all"
             if subcmd not in _FAMILY_GMAIL_READONLY_SUBCMDS:
                 return PolicyAction.DENY, "family_gmail_subcommand_denied"
 
@@ -840,14 +861,20 @@ class PermissionGate:
         return PolicyAction.DENY, "family_gmail_namespace_denied"
 
     def _evaluate_family_shell(self, cmd: str) -> tuple[PolicyAction, str]:
+        if not cmd or not cmd.strip() or _has_unquoted_shell_expansion(cmd):
+            return PolicyAction.DENY, "family_shell_unsafe"
         tokens = self._tokenize_safe_shell(cmd)
         if not tokens:
             return PolicyAction.DENY, "family_shell_unsafe"
-        binary = tokens[0]
+        idx = 1 if _AGY_ACCOUNT_PREFIX_RE.match(tokens[0]) else 0
+        if idx >= len(tokens) or _ENV_ASSIGN_RE.match(tokens[idx]):
+            return PolicyAction.DENY, "family_shell_unsafe"
+        binary = _resolve_plugin_binary(tokens[idx])
+        norm_tokens = [binary, *tokens[idx + 1 :]] if binary else []
         if binary == "gcalendar":
-            return self._evaluate_family_gcalendar(tokens)
+            return self._evaluate_family_gcalendar(norm_tokens)
         if binary == "gmail":
-            return self._evaluate_family_gmail(tokens)
+            return self._evaluate_family_gmail(norm_tokens)
         return PolicyAction.DENY, "family_shell_command_denied"
 
     def _matches_learned_allowlist(self, req: PermissionRequest) -> bool:

@@ -651,6 +651,10 @@ class SlackEventGateway:
                 )
                 return
             if channel_type in ("channel", "group"):
+                text = str(event.get("text", ""))
+                # Explicit @bot mentions are handled by the `app_mention` listener cleanly.
+                if self._bot_user_id and f"<@{self._bot_user_id}>" in text:
+                    return
                 channel = str(event.get("channel", ""))
                 thread_ts = str(event.get("thread_ts", ""))
                 if channel and thread_ts and await self.db.has_thread_session(channel, thread_ts):

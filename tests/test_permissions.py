@@ -989,3 +989,84 @@ async def test_unattended_scoped_network_aside_and_gsheets_grants(tmp_path: Path
             allowed_gsheets_write_ids=frozenset({sheet_id}),
         )
         assert gate.evaluate_policy(bad_req)[0] == PolicyAction.DENY, bad_cmd
+
+
+async def test_family_wildcard_readonly_calendar_and_gmail_blocks_writes_and_files(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "fam_wild.db")
+    await db.initialize()
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    cfg = PermissionsConfig(
+        mode="autonomous",
+        family_calendar_ids=["*"],
+        family_gmail_label="*",
+        family_allow_write=False,
+    )
+    gate = PermissionGate(config=cfg, workspace_dir=ws, base_dir=tmp_path, db=db)
+
+    def _fam_shell(cmd: str) -> PermissionRequest:
+        return PermissionRequest(
+            request_id="fw",
+            session_id="s_fam",
+            tool_name="run_command",
+            tool_kind="execute",
+            tool_title="Family CLI",
+            args={"CommandLine": cmd},
+            options=DEFAULT_OPTIONS,
+            user_role=UserRole.FAMILY,
+            is_private_admin_surface=False,
+        )
+
+    # Read-only Calendar (all calendars), Gmail (full inbox), and Web search are ALLOWED.
+    for ok_cmd in (
+        "gcalendar readonly calendars",
+        "gcalendar readonly today",
+        "gcalendar readonly events --cal primary",
+        "gmail readonly search 'ParentSquare'",
+        "gmail readonly get 1a253c43414eece0",
+        "gmail readonly labels",
+        "gmail readonly unread",
+    ):
+        act, _ = gate.evaluate_policy(_fam_shell(ok_cmd))
+        assert act == PolicyAction.ALLOW, ok_cmd
+
+    web_req = PermissionRequest(
+        request_id="fw_web",
+        session_id="s_fam",
+        tool_name="search_web",
+        tool_kind="other",
+        tool_title="Web search",
+        options=DEFAULT_OPTIONS,
+        user_role=UserRole.FAMILY,
+        is_private_admin_surface=False,
+    )
+    assert gate.evaluate_policy(web_req) == (PolicyAction.ALLOW, "family_allowed_tool")
+
+    # Writes, file flags, other plugins, local file reads, and shell chaining are DENIED!
+    for bad_cmd in (
+        "gcalendar mutate create --cal primary --summary Test",
+        "gmail mutate send --to a@b.com --subject Hi --body Hi",
+        "gmail mutate create-draft --to a@b.com --subject Hi --body Hi",
+        "gmail readonly download-attachment 123 456",
+        "gmail readonly search 'x' --out /tmp/leak.txt",
+        "gmail readonly search 'x'; cat ~/.ssh/id_rsa",
+        "gsheets readonly read 1FakeSheetId0123456789 'Sheet1!A1:B2'",
+        "ls -la",
+    ):
+        act, _ = gate.evaluate_policy(_fam_shell(bad_cmd))
+        assert act == PolicyAction.DENY, bad_cmd
+
+    local_read = PermissionRequest(
+        request_id="fw_read",
+        session_id="s_fam",
+        tool_name="read_file",
+        tool_kind="read",
+        tool_title="Read memory",
+        args={"Path": str(ws / "MEMORY.md")},
+        options=DEFAULT_OPTIONS,
+        user_role=UserRole.FAMILY,
+        is_private_admin_surface=False,
+    )
+    assert gate.evaluate_policy(local_read)[0] == PolicyAction.DENY

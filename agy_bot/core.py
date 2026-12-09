@@ -888,32 +888,58 @@ class BotCore:
 
         if user_role == UserRole.FAMILY:
             perms = self.config.bot.permissions
-            cal_list = (
-                ", ".join(f"`{cid}`" for cid in perms.family_calendar_ids)
-                if perms.family_calendar_ids
-                else "(none configured)"
-            )
-            gmail_label = perms.family_gmail_label or "(none configured)"
+            cal_all = "*" in perms.family_calendar_ids
+            gmail_all = perms.family_gmail_label.strip() == "*"
+            if cal_all:
+                cal_line = (
+                    "- **Google Calendar**: Read-only access to all connected calendars "
+                    "(`gcalendar readonly calendars/today/events/search/get/freebusy`)."
+                    if not perms.family_allow_write
+                    else "- **Google Calendar**: Read and write access to all connected calendars."
+                )
+            else:
+                cal_list = (
+                    ", ".join(f"`{cid}`" for cid in perms.family_calendar_ids)
+                    if perms.family_calendar_ids
+                    else "(none configured)"
+                )
+                cal_line = (
+                    f"- **Family calendar ID(s)**: {cal_list}\n"
+                    "  Always pass `--cal <family_calendar_id>` explicitly on every `gcalendar` "
+                    "command. Never target `primary` or other calendars."
+                )
+
+            if gmail_all:
+                gmail_line = (
+                    "- **Gmail**: Read-only access to the connected inbox "
+                    "(`gmail readonly search/read/get/threads/list/labels/unread`)."
+                    if not perms.family_allow_write
+                    else "- **Gmail**: Read and write access to the connected inbox."
+                )
+            else:
+                gmail_label = perms.family_gmail_label or "(none configured)"
+                gmail_line = (
+                    f"- **Family Gmail label**: `{gmail_label}`\n"
+                    f"  Always include `label:{gmail_label}` (without top-level `OR` or `{{}}`) "
+                    "when running `gmail readonly search`, `gmail readonly read`, or "
+                    "`gmail readonly threads`."
+                )
+
             write_note = (
-                "Read and write access is enabled for the family calendar and family emails."
+                "Read and write access is enabled for the allowed calendar and Gmail scope."
                 if perms.family_allow_write
-                else "Read-only access is enabled for the family calendar and family emails."
+                else (
+                    "Read-only access ONLY (all writes—sending emails, editing calendar events, "
+                    "modifying files, or running write commands—are hard-blocked by policy)."
+                )
             )
             family_context = (
                 "## Session Authorization: Family User\n"
                 "You are assisting a family member in Slack. Be concise, calm, and helpful.\n"
                 f"{write_note}\n"
-                f"- **Family calendar ID(s)**: {cal_list}\n"
-                "  Always pass `--cal <family_calendar_id>` explicitly on every `gcalendar` "
-                "command (`readonly events/today/search/get/instances/conflicts/acl` and "
-                "`mutate create/update/recurring/delete/rsvp`). Never target `primary` or "
-                "other calendars, and never use `quick-add` or `move`.\n"
-                f"- **Family Gmail label**: `{gmail_label}`\n"
-                f"  Always include `label:{gmail_label}` (without top-level `OR` or `{{}}`) "
-                "when running `gmail readonly search`, `gmail readonly read`, or "
-                "`gmail readonly threads`.\n"
-                "  For `gmail mutate send/reply/forward/create-draft/update-draft/send-draft`, "
-                "always pass inline `--body` (never `--body-file` or `--file`).\n"
+                "- **Web search**: Allowed (`search_web`, `read_url_content`).\n"
+                f"{cal_line}\n"
+                f"{gmail_line}\n"
                 "- Do not attempt to read local files, run arbitrary shell commands, or access "
                 "admin-only personal memory."
             )
